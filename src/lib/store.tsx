@@ -197,6 +197,9 @@ interface AppStoreValue {
   setInboxOpen: (open: boolean) => void;
   schedulesOpen: boolean;
   setSchedulesOpen: (open: boolean) => void;
+  dispatchOpen: boolean;
+  setDispatchOpen: (open: boolean) => void;
+  reloadAgents: () => Promise<void>;
   skillsMcpOpen: boolean;
   setSkillsMcpOpen: (open: boolean) => void;
 
@@ -372,6 +375,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [inboxOpen, setInboxOpen] = useState(false);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
   const [skillsMcpOpen, setSkillsMcpOpen] = useState(false);
   const [projectWizardOpen, setProjectWizardOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -1791,6 +1795,15 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     [reportError],
   );
 
+  const reloadAgents = useCallback(async () => {
+    try {
+      const list = await invokeCommand(TAURI_COMMANDS.LIST_AGENTS);
+      setAgents(list);
+    } catch (err) {
+      reportError(err);
+    }
+  }, [reportError]);
+
   const createAgent = useCallback(
     async (input: CreateAgentInput): Promise<Agent> => {
       const created = await invokeCommand(TAURI_COMMANDS.CREATE_AGENT, {
@@ -2586,6 +2599,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     setInboxOpen,
     schedulesOpen,
     setSchedulesOpen,
+    dispatchOpen,
+    setDispatchOpen,
+    reloadAgents,
     skillsMcpOpen,
     setSkillsMcpOpen,
     projectWizardOpen,

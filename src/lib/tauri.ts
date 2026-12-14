@@ -2934,6 +2934,14 @@ async function mockInvoke<K extends TauriCommandName>(
       })) as TauriCommandMap[K]["result"];
     }
 
+    case TAURI_COMMANDS.PLAN_DISPATCH_WAVE:
+    case TAURI_COMMANDS.LIST_TASK_WORKTREES:
+    case TAURI_COMMANDS.CREATE_TASK_WORKTREE:
+    case TAURI_COMMANDS.REMOVE_TASK_WORKTREE:
+      throw new Error(
+        "Dispatch and git worktrees need the AgentDesk desktop app (not available in browser preview).",
+      );
+
     default:
       throw new Error(`Unsupported IPC command: ${String(command)}`);
   }

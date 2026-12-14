@@ -152,13 +152,30 @@ fn is_executable_file(path: &Path) -> bool {
 /// `--dangerously-skip-permissions`, so every side-effect tool call routes
 /// through `session/request_permission` + AgentDesk Compliance Path Guard.
 pub fn build_agy_acp_args(request: &TurnRequest) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "acp".to_string(),
         "--stdio".to_string(),
         "--sandbox".to_string(),
         "--add-dir".to_string(),
         request.agent.workspace_path.clone(),
-    ]
+    ];
+    push_linked_worktree_git_dir(&mut args, &request.agent.workspace_path);
+    args
+}
+
+/// When the agent workspace is a linked git worktree (`../mech-wt/T-0xx`), `git commit` inside
+/// it writes objects/refs to the main checkout's `.git` folder. Under `--sandbox` that folder is
+/// outside the workspace, so it is added as an extra directory. Only the shared `.git` folder is
+/// added, never the main checkout's working files.
+fn push_linked_worktree_git_dir(args: &mut Vec<String>, workspace_path: &str) {
+    if let Some(common) =
+        crate::orchestration::linked_worktree_common_dir(Path::new(workspace_path))
+    {
+        if crate::compliance::blocked_credential_reason(&common).is_none() {
+            args.push("--add-dir".to_string());
+            args.push(common.to_string_lossy().to_string());
+        }
+    }
 }
 
 /// Builds arguments for documented headless `stream-json` fallback mode.
@@ -172,6 +189,7 @@ pub fn build_agy_headless_args(request: &TurnRequest, formatted_prompt: &str) ->
         "--add-dir".to_string(),
         request.agent.workspace_path.clone(),
     ];
+    push_linked_worktree_git_dir(&mut args, &request.agent.workspace_path);
 
     if !request.agent.model.trim().is_empty() {
         args.push("--model".to_string());
@@ -2365,6 +2383,12 @@ async fn terminate_child(child: &mut Child) {
             {
                 return;
             }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            crate::backends::kill_process_tree(pid);
         }
     }
     let _ = child.kill().await;

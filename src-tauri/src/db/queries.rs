@@ -911,6 +911,9 @@ impl Database {
         if saved.timestamp.trim().is_empty() {
             saved.timestamp = now_rfc3339();
         }
+        // Never persist tokens/keys that agents put on command lines or in MCP arguments.
+        saved.summary = crate::compliance::redact_secrets(&saved.summary);
+        saved.detail = saved.detail.as_ref().map(crate::compliance::redact_json);
 
         let detail_json = saved
             .detail

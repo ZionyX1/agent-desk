@@ -16,6 +16,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 import { InboxPanel } from "@/components/InboxPanel";
 import { SchedulesModal } from "@/components/SchedulesModal";
 import { SkillsMcpModal } from "@/components/SkillsMcpModal";
+import { DispatchModal } from "@/components/DispatchModal";
 
 const WorkspaceShell: React.FC = () => {
   const {
@@ -185,6 +186,7 @@ const WorkspaceShell: React.FC = () => {
       <InboxPanel />
       <SchedulesModal />
       <SkillsMcpModal />
+      <DispatchModal />
       <SettingsModal />
       <CommandPalette />
     </div>

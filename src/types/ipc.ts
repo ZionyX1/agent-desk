@@ -123,6 +123,12 @@ export const TAURI_COMMANDS = {
   SAVE_SHARED_SKILL: "save_shared_skill",
   DELETE_SHARED_SKILL: "delete_shared_skill",
   SYNC_ALL_SHARED_SKILLS: "sync_all_shared_skills",
+
+  // Orchestration: dispatch waves + per-task git worktrees (mech-agent-kit PARALLEL.md)
+  PLAN_DISPATCH_WAVE: "plan_dispatch_wave",
+  LIST_TASK_WORKTREES: "list_task_worktrees",
+  CREATE_TASK_WORKTREE: "create_task_worktree",
+  REMOVE_TASK_WORKTREE: "remove_task_worktree",
 } as const;
 
 export type TauriCommandName =
@@ -683,6 +689,68 @@ export interface AddMcpServerInput {
   commandOrUrl: string;
   args?: string[];
   workspacePath?: string | null;
+  /** Claude Code only: "local" (default, one folder), "user" (all folders/worktrees), "project". */
+  scope?: "local" | "user" | "project" | null;
+}
+
+// ============================================================================
+// Orchestration (dispatch waves + task worktrees)
+// ============================================================================
+
+export type TaskOwner = "implementer" | "claude" | "human";
+
+export interface WaveEntry {
+  taskId: string;
+  title: string;
+  lane: string;
+  owner: TaskOwner;
+  reviewTier: string;
+  needsStudio: boolean;
+  studioSlot: string | null;
+  rojoPort: number | null;
+  branch: string;
+  touches: string[];
+}
+
+export interface HeldBack {
+  taskId: string;
+  reason: string;
+}
+
+export interface WavePlan {
+  date: string;
+  implementersAllowed: number;
+  studioSlots: number;
+  implementersRunning: number;
+  prsAwaitingReview: number;
+  running: string[];
+  entries: WaveEntry[];
+  heldBack: HeldBack[];
+  warnings: string[];
+  summaryText: string;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  taskId: string | null;
+  isMain: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export interface CreateTaskWorktreeInput {
+  repoPath: string;
+  taskId: string;
+  templateAgentId?: string | null;
+}
+
+export interface CreatedTaskWorktree {
+  worktree: WorktreeInfo;
+  agent: Agent | null;
+  studioSlot: string | null;
+  rojoPort: number | null;
 }
 
 export interface SkillEntry {
@@ -1018,5 +1086,21 @@ export interface TauriCommandMap {
   sync_all_shared_skills: {
     args: { workspacePath: string };
     result: SharedProjectSkill[];
+  };
+  plan_dispatch_wave: {
+    args: { repoPath: string };
+    result: WavePlan;
+  };
+  list_task_worktrees: {
+    args: { repoPath: string };
+    result: WorktreeInfo[];
+  };
+  create_task_worktree: {
+    args: { input: CreateTaskWorktreeInput };
+    result: CreatedTaskWorktree;
+  };
+  remove_task_worktree: {
+    args: { repoPath: string; taskId: string };
+    result: void;
   };
 }

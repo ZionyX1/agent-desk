@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   CalendarClock,
   FolderKanban,
+  GitBranch,
   GitFork,
   Hash,
   Inbox,
@@ -62,6 +63,7 @@ export const Sidebar: React.FC = () => {
     setCommandPaletteOpen,
     setInboxOpen,
     setSchedulesOpen,
+    setDispatchOpen,
     setSkillsMcpOpen,
     toggleLocale,
     t,
@@ -619,6 +621,17 @@ export const Sidebar: React.FC = () => {
               <span className="flex items-center gap-2">
                 <Layers className="h-3.5 w-3.5 text-cyan-400" />
                 {t("sidebar.sharedSkills")}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDispatchOpen(true)}
+              className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-desk-panel hover:text-white"
+            >
+              <span className="flex items-center gap-2">
+                <GitBranch className="h-3.5 w-3.5 text-emerald-400" />
+                {t("sidebar.dispatch")}
               </span>
             </button>
 

@@ -57,6 +57,18 @@ pub fn validate_mcp_transport(transport: &str) -> Result<&'static str, String> {
     }
 }
 
+/// Validates a Claude Code MCP config scope (`local`, `user`, `project`).
+pub fn validate_mcp_scope(scope: &str) -> Result<&'static str, String> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "local" => Ok("local"),
+        "user" | "global" => Ok("user"),
+        "project" => Ok("project"),
+        other => Err(format!(
+            "Unsupported MCP scope '{other}'; expected local, user, or project"
+        )),
+    }
+}
+
 /// Builds `claude mcp add ...` arguments for the official Claude Code CLI.
 pub fn build_claude_mcp_add_args(input: &AddMcpServerInput) -> Result<Vec<String>, String> {
     let name = validate_mcp_name(&input.name)?;
@@ -66,13 +78,16 @@ pub fn build_claude_mcp_add_args(input: &AddMcpServerInput) -> Result<Vec<String
         return Err("Command or URL cannot be empty".to_string());
     }
 
-    let mut args = vec![
-        "mcp".to_string(),
-        "add".to_string(),
+    let mut args = vec!["mcp".to_string(), "add".to_string()];
+    if let Some(scope) = input.scope.as_deref().filter(|s| !s.trim().is_empty()) {
+        args.push("--scope".to_string());
+        args.push(validate_mcp_scope(scope)?.to_string());
+    }
+    args.extend([
         "--transport".to_string(),
         transport.to_string(),
         name,
-    ];
+    ]);
 
     if transport == "stdio" {
         args.push("--".to_string());
@@ -750,6 +765,7 @@ localfs    disabled  stdio      npx -y @mcp/fs /ws
             command_or_url: "npx".into(),
             args: vec!["-y".into(), "@mcp/demo".into()],
             workspace_path: None,
+            scope: None,
         };
         let args = build_claude_mcp_add_args(&good).unwrap();
         assert_eq!(
@@ -762,6 +778,18 @@ localfs    disabled  stdio      npx -y @mcp/fs /ws
             ..good.clone()
         };
         assert!(build_claude_mcp_add_args(&bad_name).is_err());
+
+        let user_scope = AddMcpServerInput {
+            scope: Some("user".into()),
+            ..good.clone()
+        };
+        let args = build_claude_mcp_add_args(&user_scope).unwrap();
+        assert_eq!(&args[..6], &["mcp", "add", "--scope", "user", "--transport", "stdio"]);
+        let bad_scope = AddMcpServerInput {
+            scope: Some("everywhere".into()),
+            ..good.clone()
+        };
+        assert!(build_claude_mcp_add_args(&bad_scope).is_err());
 
         let bad_transport = AddMcpServerInput {
             transport: "ftp".into(),

@@ -1240,6 +1240,12 @@ fn extract_json_retry_after(raw: &str) -> Option<String> {
 }
 
 async fn terminate_child(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            crate::backends::kill_process_tree(pid);
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }

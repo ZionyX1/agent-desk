@@ -4642,6 +4642,184 @@ pub async fn sync_all_shared_skills(
     compliance::sync_all_shared_skills(Path::new(workspace_path.trim())).map_err(|e| e.to_string())
 }
 
+// ============================================================================
+// Orchestration: dispatch-wave planning + per-task git worktrees (mech-agent-kit PARALLEL.md)
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTaskWorktreeInput {
+    pub repo_path: String,
+    pub task_id: String,
+    /// Optional agent whose backend/model/role prompt/tools are copied into a new agent that
+    /// works only inside the new worktree. `T-XXX` in its role prompt becomes the task id.
+    pub template_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedTaskWorktree {
+    pub worktree: crate::orchestration::WorktreeInfo,
+    pub agent: Option<Agent>,
+    pub studio_slot: Option<String>,
+    pub rojo_port: Option<u16>,
+}
+
+fn validated_repo_path(repo_path: &str) -> Result<PathBuf, String> {
+    validate_existing_agent_workspace(repo_path)?;
+    let repo = PathBuf::from(repo_path.trim());
+    if !repo.join("docs").join("STATUS.md").is_file() {
+        return Err(format!(
+            "`{}` does not look like the game repo (docs/STATUS.md not found). Pick the main checkout, not a worktree.",
+            repo.display()
+        ));
+    }
+    if crate::orchestration::linked_worktree_common_dir(&repo).is_some() {
+        return Err("Pick the main checkout of the game repo, not a task worktree.".to_string());
+    }
+    Ok(repo)
+}
+
+async fn plan_dispatch_wave_core(repo: &Path) -> Result<crate::orchestration::WavePlan, String> {
+    let (tasks, board) = crate::orchestration::load_repo_tasks(repo)?;
+    let worktrees = crate::orchestration::worktree::list_worktrees(repo)
+        .await
+        .unwrap_or_default();
+    let wt_ids: HashSet<String> = worktrees
+        .iter()
+        .filter(|w| !w.is_main)
+        .filter_map(|w| w.task_id.clone())
+        .collect();
+    let date = Utc::now().format("%Y-%m-%d").to_string();
+    Ok(crate::orchestration::plan_wave(&tasks, &board, &wt_ids, &date))
+}
+
+/// Read-only: proposes the next wave from `docs/STATUS.md` + `docs/tasks/` (PARALLEL.md §3).
+/// Never writes STATUS.md; the human approves the wave by creating the worktrees.
+#[tauri::command]
+pub async fn plan_dispatch_wave(
+    repo_path: String,
+) -> Result<crate::orchestration::WavePlan, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    plan_dispatch_wave_core(&repo).await
+}
+
+#[tauri::command]
+pub async fn list_task_worktrees(
+    repo_path: String,
+) -> Result<Vec<crate::orchestration::WorktreeInfo>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    crate::orchestration::worktree::list_worktrees(&repo).await
+}
+
+/// Human "go" for one task of the planned wave: re-checks the dispatch rules, creates
+/// `../mech-wt/<task>` on the task branch, and optionally a worktree-scoped implementer agent.
+#[tauri::command]
+pub async fn create_task_worktree(
+    state: State<'_, AppState>,
+    input: CreateTaskWorktreeInput,
+) -> Result<CreatedTaskWorktree, String> {
+    let repo = validated_repo_path(&input.repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&input.task_id)?;
+
+    // Re-plan right now so a stale UI can never launch a conflicting task.
+    let plan = plan_dispatch_wave_core(&repo).await?;
+    let entry = match plan.entries.iter().find(|e| e.task_id == task_id) {
+        Some(e) => e.clone(),
+        None => {
+            let why = plan
+                .held_back
+                .iter()
+                .find(|h| h.task_id == task_id)
+                .map(|h| h.reason.clone())
+                .unwrap_or_else(|| "it is not `ready` in docs/STATUS.md".to_string());
+            return Err(format!("{task_id} cannot start now: {why}"));
+        }
+    };
+    if entry.owner == crate::orchestration::TaskOwner::Claude {
+        return Err(format!(
+            "{task_id} is a Claude (lane K) task; run it in your Claude Code session, not as an agy implementer."
+        ));
+    }
+
+    let worktree = crate::orchestration::worktree::create_task_worktree(
+        &repo,
+        &task_id,
+        &entry.branch,
+        crate::orchestration::worktree::DEFAULT_BASE_BRANCH,
+    )
+    .await?;
+
+    let mut agent = None;
+    if let Some(template_id) = input.template_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let template = state.db.get_agent(template_id).map_err(|e| e.to_string())?;
+        let wt_path = worktree.path.clone();
+        let mut role_prompt = template
+            .role_prompt
+            .replace("../mech-wt/T-XXX", &wt_path)
+            .replace("T-XXX", &task_id);
+        role_prompt.push_str(&format!(
+            "\n\n[AgentDesk] Task {task_id} · branch `{}` · worktree `{wt_path}`.",
+            entry.branch
+        ));
+        if let (Some(slot), Some(port)) = (&entry.studio_slot, entry.rojo_port) {
+            role_prompt.push_str(&format!(
+                " Studio slot {slot}: use `rojo serve --port {port}` and select ONLY your own Studio window before every MCP session."
+            ));
+        }
+        let created = state
+            .db
+            .create_agent(CreateAgentInput {
+                name: format!("{} · {task_id}", template.name.trim()),
+                avatar: template.avatar.clone(),
+                role_prompt,
+                backend: template.backend,
+                model: template.model.clone(),
+                workspace_path: wt_path,
+                tool_config: template.tool_config.clone(),
+                auto_approve_readonly: template.auto_approve_readonly,
+                autonomous_mode: template.autonomous_mode,
+            })
+            .map_err(|e| e.to_string())?;
+        agent = Some(created);
+    }
+
+    Ok(CreatedTaskWorktree {
+        worktree,
+        agent,
+        studio_slot: entry.studio_slot,
+        rojo_port: entry.rojo_port,
+    })
+}
+
+/// Removes `../mech-wt/<task>` WITHOUT `--force` (git refuses if work is uncommitted).
+/// Refuses while an agent working in that worktree is still running.
+#[tauri::command]
+pub async fn remove_task_worktree(
+    state: State<'_, AppState>,
+    repo_path: String,
+    task_id: String,
+) -> Result<(), String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&task_id)?;
+    let wt = crate::orchestration::worktree::worktree_path_for(&repo, &task_id);
+    let wt_canon = std::fs::canonicalize(&wt).ok();
+    if let (Some(wt_canon), Ok(agents)) = (wt_canon, state.db.list_agents()) {
+        for a in agents {
+            let same = std::fs::canonicalize(&a.workspace_path)
+                .map(|p| p == wt_canon)
+                .unwrap_or(false);
+            if same && !matches!(a.status, AgentStatus::Idle | AgentStatus::Error) {
+                return Err(format!(
+                    "Agent `{}` is still active in this worktree; stop it first.",
+                    a.name
+                ));
+            }
+        }
+    }
+    crate::orchestration::worktree::remove_task_worktree(&repo, &task_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

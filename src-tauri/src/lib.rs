@@ -3,6 +3,7 @@ pub mod commands;
 pub mod compliance;
 pub mod db;
 pub mod models;
+pub mod orchestration;
 pub mod state;
 
 use chrono::{DateTime, Utc};
@@ -322,6 +323,10 @@ pub fn run() {
             commands::save_shared_skill,
             commands::delete_shared_skill,
             commands::sync_all_shared_skills,
+            commands::plan_dispatch_wave,
+            commands::list_task_worktrees,
+            commands::create_task_worktree,
+            commands::remove_task_worktree,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AgentDesk");

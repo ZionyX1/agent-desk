@@ -834,6 +834,11 @@ pub struct AddMcpServerInput {
     #[serde(default)]
     pub args: Vec<String>,
     pub workspace_path: Option<String>,
+    /// Claude Code config scope (`local` | `user` | `project`). `None` keeps the CLI default
+    /// (`local`, which is tied to one folder path and is therefore NOT visible from other
+    /// git worktrees). Use `user` for servers every task worktree needs, e.g. Roblox Studio MCP.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -85,6 +85,32 @@ pub fn backend_display_name(kind: BackendKind) -> &'static str {
     }
 }
 
+/// Terminates the whole process tree rooted at `pid` on Windows.
+///
+/// `Child::kill` only ends the direct child. On Windows the CLIs are often launched through
+/// wrappers (`claude.cmd`, `agy.cmd`) that start `node` plus MCP server children (for example the
+/// Roblox Studio MCP bridge); killing only the wrapper leaves those running and holding files
+/// in the task worktree. `taskkill /T /F` ends the whole tree. No-op on other platforms, where
+/// the adapters already send SIGTERM before `kill`.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Formats an optional process exit code cleanly for user-facing error messages.
 pub fn format_exit_code(code: Option<i32>) -> String {
     match code {
