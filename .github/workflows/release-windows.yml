@@ -1,0 +1,120 @@
+name: Windows CI & Release
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (Frontend + Rust + Compliance Audits)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (TypeScript + Vite)
+        run: npm run build
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Run Rust unit & compliance tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  build-windows:
+    name: Build Windows Installers (NSIS + MSI)
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri 2 Windows installers (NSIS + MSI)
+        run: npm run tauri build -- --bundles nsis,msi
+
+      - name: Verify installer outputs exist
+        shell: pwsh
+        run: |
+          $nsis = @(Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue)
+          $msi = @(Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue)
+          if ($nsis.Count -eq 0) {
+            throw "Expected NSIS .exe installer in src-tauri/target/release/bundle/nsis/"
+          }
+          if ($msi.Count -eq 0) {
+            throw "Expected MSI .msi installer in src-tauri/target/release/bundle/msi/"
+          }
+          Write-Host "NSIS installers:"
+          $nsis | ForEach-Object { Write-Host "  - $($_.FullName)" }
+          Write-Host "MSI installers:"
+          $msi | ForEach-Object { Write-Host "  - $($_.FullName)" }
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentdesk-windows-installers
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create draft GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
