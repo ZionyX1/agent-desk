@@ -55,7 +55,6 @@ const STATUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_LIMIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 // ============================================================================
@@ -1201,7 +1200,7 @@ async fn run_agy_acp_turn(ctx: &mut AgyTurnContext) -> AcpAttemptOutcome {
     let mut io_error_detail: Option<String> = None;
 
     while !cancelled && !turn_finished {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -1354,7 +1353,7 @@ async fn run_agy_acp_turn(ctx: &mut AgyTurnContext) -> AcpAttemptOutcome {
             let detail = if timed_out {
                 format!(
                     "Antigravity CLI (agy) stopped responding for {}s and was terminated. Try sending your request again.",
-                    STREAM_IDLE_TIMEOUT.as_secs()
+                    crate::backends::stream_idle_timeout().as_secs()
                 )
             } else if !stderr_text.is_empty() {
                 if looks_like_agy_auth_error(&stderr_text, None) {
@@ -1817,7 +1816,7 @@ async fn run_agy_headless_turn(ctx: &mut AgyTurnContext) {
     let mut raw_stdout_fallback = String::new();
 
     while !cancelled && !turn_finished {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -2093,7 +2092,7 @@ async fn run_agy_headless_turn(ctx: &mut AgyTurnContext) {
             let detail = if timed_out {
                 format!(
                     "Antigravity CLI (agy) stopped responding for {}s and was terminated. Try sending your request again.",
-                    STREAM_IDLE_TIMEOUT.as_secs()
+                    crate::backends::stream_idle_timeout().as_secs()
                 )
             } else if !combined_diag.is_empty() {
                 let code_note = exit_code

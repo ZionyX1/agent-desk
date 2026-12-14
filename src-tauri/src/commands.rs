@@ -49,6 +49,10 @@ impl Drop for DoneSignalGuard {
     }
 }
 
+/// How long a queued channel delegation waits for a free session slot before it is skipped.
+const CHANNEL_SLOT_WAIT: Duration = Duration::from_secs(30 * 60);
+const CHANNEL_SLOT_POLL: Duration = Duration::from_secs(2);
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
@@ -401,8 +405,7 @@ async fn launch_turn(
 ) -> Result<(), String> {
     // 1. Enforce concurrency cap + rate-limit pause before spawning any child process.
     let permit = state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
         .map_err(|e| {
             format_compliance_error_for_agent(&agent.name, e, &state, &agent.id, agent.backend)
         })?;
@@ -901,6 +904,7 @@ async fn pump_turn_events(
                             "messageId": saved.id,
                             "isError": saved.is_error,
                             "toolCalls": saved.tool_calls.len(),
+                            "durationMs": usage.as_ref().and_then(|u| u.duration_ms),
                         })),
                         input_tokens: usage.as_ref().map(|u| u.input_tokens),
                         output_tokens: usage.as_ref().map(|u| u.output_tokens),
@@ -1331,12 +1335,44 @@ async fn run_channel_orchestration(
             &members,
         );
 
-        // 3. Enforce concurrency cap and rate-limit pauses (zero auto-retry!).
-        let permit = match state.limiter.try_acquire_session(
-            &item.target_agent.id,
-            Some(item.target_agent.backend),
-            &thread.id,
-        ) {
+        // 3. Enforce pause, concurrency cap and rate-limit pauses (zero auto-retry on limits!).
+        //    A full concurrency cap is not a provider limit: the delegation waits in line for a
+        //    free session slot (bounded, cancellable) instead of being dropped.
+        let mut acquired = state.acquire_session(&item.target_agent, &thread.id);
+        if matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. })) {
+            emit_and_persist_channel_system_error(
+                &app,
+                &state,
+                &thread.id,
+                &item.target_agent.id,
+                Some(&item.target_agent.name),
+                Some(item.target_agent.backend),
+                ActivityKind::System,
+                &format!(
+                    "@{} is queued: all session slots are busy. It starts when one frees up (up to {} minutes).",
+                    item.target_agent.name,
+                    CHANNEL_SLOT_WAIT.as_secs() / 60
+                ),
+                Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth, "queued": true })),
+            );
+            let deadline = tokio::time::Instant::now() + CHANNEL_SLOT_WAIT;
+            while matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. }))
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(CHANNEL_SLOT_POLL) => {}
+                    _ = cancel_rx.changed() => {}
+                }
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                acquired = state.acquire_session(&item.target_agent, &thread.id);
+            }
+            if *cancel_rx.borrow() {
+                break;
+            }
+        }
+        let permit = match acquired {
             Ok(permit) => permit,
             Err(err) => {
                 let is_rate_limit = matches!(err, ComplianceError::AgentRateLimited { .. });
@@ -2245,8 +2281,7 @@ pub async fn retry_last_turn(
         return Err(format_agent_rate_limit_error(&agent.name, &pause));
     }
     let permit = state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
         .map_err(|err| {
             format_compliance_error_for_agent(
                 &agent.name,
@@ -2814,6 +2849,9 @@ pub async fn write_agent_memory(
     content: String,
 ) -> Result<MemoryFileContent, String> {
     let agent = state.db.get_agent(&agent_id).map_err(|e| e.to_string())?;
+    if compliance::is_shared_rules_repo(Path::new(&agent.workspace_path)) {
+        return Err("This workspace is a shared-rules repo (mech-agent-kit): AGENTS.md / CLAUDE.md are git-tracked project rules. Change them through a task and PR, not the Memory tab.".to_string());
+    }
     compliance::write_memory_file(
         &agent.id,
         Path::new(&agent.workspace_path),
@@ -3145,8 +3183,7 @@ pub(crate) async fn execute_schedule_run(
 
     // 3. Enforce concurrency cap (+ rate-limit double-check) via SessionPermit.
     let permit = match state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
     {
         Ok(permit) => permit,
         Err(err) => {
@@ -3824,6 +3861,9 @@ async fn create_project_core(
     let ws_path = ensure_project_workspace_dir(&input.workspace_path)?;
 
     // Sync shared project rules into BOTH `<workspace>/CLAUDE.md` and `<workspace>/AGENTS.md`.
+    if compliance::is_shared_rules_repo(&ws_path) {
+        return Err("This folder is a shared-rules repo (mech-agent-kit). AgentDesk Projects would write into its git-tracked AGENTS.md / CLAUDE.md; use Dispatch & Worktrees for this repo instead.".to_string());
+    }
     compliance::sync_project_rules_to_workspace(&ws_path, &input.name, &input.shared_rules)
         .map_err(|e| e.to_string())?;
 
@@ -3929,6 +3969,11 @@ async fn update_project_core(
         next_lead_backend,
         settings.api_key_adapter_enabled,
     )?;
+
+    // The workspace cannot change on update, so check the existing one before writing.
+    if compliance::is_shared_rules_repo(Path::new(existing.workspace_path.trim())) {
+        return Err("This folder is a shared-rules repo (mech-agent-kit). AgentDesk Projects would write into its git-tracked AGENTS.md / CLAUDE.md; use Dispatch & Worktrees for this repo instead.".to_string());
+    }
 
     let updated = state.db.update_project(input).map_err(|e| e.to_string())?;
 
@@ -4685,13 +4730,24 @@ async fn plan_dispatch_wave_core(repo: &Path) -> Result<crate::orchestration::Wa
     let worktrees = crate::orchestration::worktree::list_worktrees(repo)
         .await
         .unwrap_or_default();
-    let wt_ids: HashSet<String> = worktrees
-        .iter()
-        .filter(|w| !w.is_main)
-        .filter_map(|w| w.task_id.clone())
-        .collect();
-    let date = Utc::now().format("%Y-%m-%d").to_string();
-    Ok(crate::orchestration::plan_wave(&tasks, &board, &wt_ids, &date))
+    let mut wt_ids: HashSet<String> = HashSet::new();
+    let mut leases: HashMap<String, String> = HashMap::new();
+    for w in worktrees.iter().filter(|w| !w.is_main) {
+        if let Some(id) = &w.task_id {
+            wt_ids.insert(id.clone());
+            if let Some(lease) = crate::orchestration::worktree::read_studio_lease(Path::new(&w.path)) {
+                leases.insert(lease.slot, id.clone());
+            }
+        }
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    Ok(crate::orchestration::plan_wave(&tasks, &board, &wt_ids, &leases, &date))
+}
+
+fn task_review_tiers(repo: &Path) -> HashMap<String, String> {
+    crate::orchestration::load_repo_tasks(repo)
+        .map(|(tasks, _)| tasks.into_iter().map(|t| (t.id, t.review_tier)).collect())
+        .unwrap_or_default()
 }
 
 /// Read-only: proposes the next wave from `docs/STATUS.md` + `docs/tasks/` (PARALLEL.md §3).
@@ -4749,6 +4805,17 @@ pub async fn create_task_worktree(
         crate::orchestration::worktree::DEFAULT_BASE_BRANCH,
     )
     .await?;
+
+    if let (Some(slot), Some(port)) = (&entry.studio_slot, entry.rojo_port) {
+        crate::orchestration::worktree::write_studio_lease(
+            Path::new(&worktree.path),
+            &crate::orchestration::worktree::StudioLease {
+                slot: slot.clone(),
+                rojo_port: port,
+                since: now_iso(),
+            },
+        )?;
+    }
 
     let mut agent = None;
     if let Some(template_id) = input.template_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -4818,6 +4885,183 @@ pub async fn remove_task_worktree(
         }
     }
     crate::orchestration::worktree::remove_task_worktree(&repo, &task_id).await
+}
+
+/// Studio slots currently leased by task worktrees (slot -> task id, port).
+#[tauri::command]
+pub async fn list_studio_leases(
+    repo_path: String,
+) -> Result<Vec<(String, crate::orchestration::worktree::StudioLease)>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let worktrees = crate::orchestration::worktree::list_worktrees(&repo).await?;
+    Ok(worktrees
+        .iter()
+        .filter(|w| !w.is_main)
+        .filter_map(|w| {
+            let id = w.task_id.clone()?;
+            crate::orchestration::worktree::read_studio_lease(Path::new(&w.path)).map(|l| (id, l))
+        })
+        .collect())
+}
+
+/// Frees a task's Studio slot while keeping its worktree (removing the worktree also frees it).
+#[tauri::command]
+pub async fn release_studio_slot(repo_path: String, task_id: String) -> Result<bool, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&task_id)?;
+    let wt = crate::orchestration::worktree::worktree_path_for(&repo, &task_id);
+    crate::orchestration::worktree::clear_studio_lease(&wt)
+}
+
+#[tauri::command]
+pub async fn list_pull_requests(
+    repo_path: String,
+) -> Result<Vec<crate::orchestration::github::PullRequestInfo>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let tiers = task_review_tiers(&repo);
+    crate::orchestration::github::list_pull_requests(&repo, &tiers).await
+}
+
+/// Human merge button: one PR at a time, CI green and conflict-free, and an explicit
+/// confirmation for claude-required PRs. Logged in the Activity Log.
+#[tauri::command]
+pub async fn merge_pull_request(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_path: String,
+    number: u64,
+    human_confirmed: bool,
+) -> Result<crate::orchestration::github::PullRequestInfo, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let tiers = task_review_tiers(&repo);
+    let pr =
+        crate::orchestration::github::merge_pull_request(&repo, number, human_confirmed, &tiers)
+            .await?;
+    record_activity(
+        &app,
+        &state,
+        ActivityLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now_iso(),
+            kind: ActivityKind::System,
+            agent_id: None,
+            agent_name: None,
+            thread_id: None,
+            backend: None,
+            summary: format!("Merged PR #{} ({})", pr.number, pr.title),
+            detail: Some(json!({ "pr": pr.number, "branch": pr.branch, "taskId": pr.task_id, "humanConfirmed": human_confirmed })),
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+        },
+    );
+    Ok(pr)
+}
+
+#[tauri::command]
+pub async fn update_pull_request_branch(repo_path: String, number: u64) -> Result<(), String> {
+    let repo = validated_repo_path(&repo_path)?;
+    crate::orchestration::github::update_pull_request_branch(&repo, number).await
+}
+
+/// Pause (no new turns until resumed; a running turn finishes) or resume one agent.
+#[tauri::command]
+pub async fn set_agent_paused(
+    state: State<'_, AppState>,
+    agent_id: String,
+    paused: bool,
+) -> Result<bool, String> {
+    state.db.get_agent(&agent_id).map_err(|e| e.to_string())?;
+    Ok(state.set_agent_paused(&agent_id, paused))
+}
+
+fn local_midnight_utc_rfc3339() -> String {
+    let now = chrono::Local::now();
+    let midnight = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+        .unwrap_or(now);
+    midnight.with_timezone(&Utc).to_rfc3339()
+}
+
+fn agent_usage_today(state: &AppState) -> Result<Vec<crate::orchestration::summary::AgentUsageRow>, String> {
+    let mut rows = state
+        .db
+        .agent_usage_since(&local_midnight_utc_rfc3339())
+        .map_err(|e| e.to_string())?;
+    let seen: HashSet<String> = rows.iter().map(|r| r.agent_id.clone()).collect();
+    // Include idle agents too, so every agent can be paused from the same list.
+    if let Ok(agents) = state.db.list_agents() {
+        for a in agents.into_iter().filter(|a| !seen.contains(&a.id)) {
+            rows.push(crate::orchestration::summary::AgentUsageRow {
+                agent_id: a.id.clone(),
+                agent_name: a.name.clone(),
+                backend: Some(a.backend.as_str().to_string()),
+                status: serde_json::to_value(a.status).ok().and_then(|v| v.as_str().map(String::from)),
+                ..Default::default()
+            });
+        }
+    }
+    for r in &mut rows {
+        r.paused = state.is_agent_paused(&r.agent_id);
+    }
+    Ok(rows)
+}
+
+/// Today's per-agent turns, busy time, tokens, cost, errors and paused state.
+#[tauri::command]
+pub async fn agent_usage_summary(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::orchestration::summary::AgentUsageRow>, String> {
+    agent_usage_today(&state)
+}
+
+/// Builds today's summary in Thai (agents, tasks, PRs) and puts it in the Inbox.
+#[tauri::command]
+pub async fn create_daily_summary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_path: Option<String>,
+) -> Result<InboxItem, String> {
+    let usage = agent_usage_today(&state)?;
+    let mut notes = Vec::new();
+    let mut plan = None;
+    let mut prs = None;
+    if let Some(rp) = repo_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        match validated_repo_path(rp) {
+            Ok(repo) => {
+                match plan_dispatch_wave_core(&repo).await {
+                    Ok(p) => plan = Some(p),
+                    Err(e) => notes.push(format!("อ่าน STATUS.md ไม่ได้: {e}")),
+                }
+                match crate::orchestration::github::list_pull_requests(&repo, &task_review_tiers(&repo)).await {
+                    Ok(list) => prs = Some(list),
+                    Err(e) => notes.push(format!("อ่าน PR จาก GitHub ไม่ได้: {e}")),
+                }
+            }
+            Err(e) => notes.push(e),
+        }
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let body = crate::orchestration::summary::format_daily_summary_th(
+        &date,
+        &usage,
+        plan.as_ref(),
+        prs.as_deref(),
+        &notes,
+    );
+    let item = InboxItem {
+        id: Uuid::new_v4().to_string(),
+        kind: "summary".to_string(),
+        title: format!("สรุปประจำวัน {date}"),
+        body,
+        agent_id: None,
+        thread_id: None,
+        read: false,
+        created_at: now_iso(),
+    };
+    Ok(insert_and_emit_inbox(&app, &state, item))
 }
 
 #[cfg(test)]

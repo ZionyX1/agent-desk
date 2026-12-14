@@ -1,6 +1,24 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, FolderOpen, GitBranch, Play, Trash2, X } from "lucide-react";
-import type { WavePlan, WorktreeInfo } from "@/types/ipc";
+import {
+  AlertTriangle,
+  ClipboardList,
+  ExternalLink,
+  FolderOpen,
+  GitBranch,
+  GitMerge,
+  Pause,
+  Play,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  AgentUsageRow,
+  PullRequestInfo,
+  StudioLease,
+  WavePlan,
+  WorktreeInfo,
+} from "@/types/ipc";
 import { TAURI_COMMANDS } from "@/types/ipc";
 import { useAppStore } from "@/lib/store";
 import { invokeCommand, pickWorkspaceDirectory } from "@/lib/tauri";
@@ -43,6 +61,11 @@ export const DispatchModal: React.FC = () => {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [tab, setTab] = useState<"wave" | "prs" | "agents">("wave");
+  const [leases, setLeases] = useState<Record<string, StudioLease>>({});
+  const [prs, setPrs] = useState<PullRequestInfo[] | null>(null);
+  const [confirmed, setConfirmed] = useState<Record<number, boolean>>({});
+  const [usage, setUsage] = useState<AgentUsageRow[]>([]);
 
   const refresh = useCallback(async () => {
     const repo = repoPath.trim();
@@ -50,12 +73,14 @@ export const DispatchModal: React.FC = () => {
     setBusy("plan");
     setError(null);
     try {
-      const [p, w] = await Promise.all([
+      const [p, w, l] = await Promise.all([
         invokeCommand(TAURI_COMMANDS.PLAN_DISPATCH_WAVE, { repoPath: repo }),
         invokeCommand(TAURI_COMMANDS.LIST_TASK_WORKTREES, { repoPath: repo }),
+        invokeCommand(TAURI_COMMANDS.LIST_STUDIO_LEASES, { repoPath: repo }),
       ]);
       setPlan(p);
       setWorktrees(w.filter((x) => !x.isMain));
+      setLeases(Object.fromEntries(l));
       writePref(REPO_KEY, repo);
     } catch (err) {
       setPlan(null);
@@ -64,6 +89,35 @@ export const DispatchModal: React.FC = () => {
       setBusy(null);
     }
   }, [repoPath]);
+
+  const loadPrs = useCallback(async () => {
+    const repo = repoPath.trim();
+    if (!repo) return;
+    setBusy("prs");
+    setError(null);
+    try {
+      setPrs(await invokeCommand(TAURI_COMMANDS.LIST_PULL_REQUESTS, { repoPath: repo }));
+    } catch (err) {
+      setPrs(null);
+      setError(errText(err));
+    } finally {
+      setBusy(null);
+    }
+  }, [repoPath]);
+
+  const loadUsage = useCallback(async () => {
+    try {
+      setUsage(await invokeCommand(TAURI_COMMANDS.AGENT_USAGE_SUMMARY));
+    } catch (err) {
+      setError(errText(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!dispatchOpen) return;
+    if (tab === "prs") void loadPrs();
+    if (tab === "agents") void loadUsage();
+  }, [dispatchOpen, tab, loadPrs, loadUsage]);
 
   useEffect(() => {
     if (dispatchOpen) {
@@ -122,6 +176,81 @@ export const DispatchModal: React.FC = () => {
       setBusy(null);
     }
   };
+
+  const run = async (key: string, fn: () => Promise<void>) => {
+    setBusy(key);
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const merge = (pr: PullRequestInfo) =>
+    run(`merge-${pr.number}`, async () => {
+      await invokeCommand(TAURI_COMMANDS.MERGE_PULL_REQUEST, {
+        repoPath: repoPath.trim(),
+        number: pr.number,
+        humanConfirmed: Boolean(confirmed[pr.number]),
+      });
+      setNotice(t("dispatch.merged", { number: pr.number }));
+      await loadPrs();
+    });
+
+  const updateBranch = (pr: PullRequestInfo) =>
+    run(`upd-${pr.number}`, async () => {
+      await invokeCommand(TAURI_COMMANDS.UPDATE_PULL_REQUEST_BRANCH, {
+        repoPath: repoPath.trim(),
+        number: pr.number,
+      });
+      await loadPrs();
+    });
+
+  const togglePause = (row: AgentUsageRow) =>
+    run(`pause-${row.agentId}`, async () => {
+      await invokeCommand(TAURI_COMMANDS.SET_AGENT_PAUSED, {
+        agentId: row.agentId,
+        paused: !row.paused,
+      });
+      await loadUsage();
+    });
+
+  const releaseSlot = (taskId: string) =>
+    run(`rel-${taskId}`, async () => {
+      await invokeCommand(TAURI_COMMANDS.RELEASE_STUDIO_SLOT, {
+        repoPath: repoPath.trim(),
+        taskId,
+      });
+      await refresh();
+    });
+
+  const dailySummary = () =>
+    run("summary", async () => {
+      await invokeCommand(TAURI_COMMANDS.CREATE_DAILY_SUMMARY, {
+        repoPath: repoPath.trim() || null,
+      });
+      setNotice(t("dispatch.summaryCreated"));
+    });
+
+  const tabBtn = (id: "wave" | "prs" | "agents", label: string) => (
+    <button
+      type="button"
+      onClick={() => {
+        setTab(id);
+        setError(null);
+        setNotice(null);
+      }}
+      className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+        tab === id ? "bg-indigo-600 text-white" : "text-slate-300 hover:bg-desk-panel"
+      }`}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <div
@@ -194,6 +323,22 @@ export const DispatchModal: React.FC = () => {
           </div>
           <p className="text-[11px] leading-relaxed text-slate-500">{t("dispatch.templateHint")}</p>
 
+          <div className="flex flex-wrap items-center gap-1 border-b border-desk-border pb-2">
+            {tabBtn("wave", t("dispatch.tabWave"))}
+            {tabBtn("prs", t("dispatch.tabPrs"))}
+            {tabBtn("agents", t("dispatch.tabAgents"))}
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void dailySummary()}
+              className="ml-auto inline-flex items-center gap-1 rounded-md border border-desk-border px-2.5 py-1 text-[11px] text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+            >
+              <ClipboardList className="h-3.5 w-3.5" />
+              {t("dispatch.dailySummary")}
+            </button>
+          </div>
+
+          {tab === "wave" && (<>
           <button
             type="button"
             disabled={!repoPath.trim() || busy !== null}
@@ -312,8 +457,26 @@ export const DispatchModal: React.FC = () => {
                 >
                   <div className="min-w-0 font-mono text-[10px] text-slate-300">
                     <div className="truncate">{w.path}</div>
-                    <div className="text-slate-500">{w.branch ?? "(detached)"}</div>
+                    <div className="text-slate-500">
+                      {w.branch ?? "(detached)"}
+                      {w.taskId && leases[w.taskId]
+                        ? ` · ${t("dispatch.studio", {
+                            slot: leases[w.taskId].slot,
+                            port: leases[w.taskId].rojoPort,
+                          })}`
+                        : ""}
+                    </div>
                   </div>
+                  {w.taskId && leases[w.taskId] && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void releaseSlot(w.taskId as string)}
+                      className="shrink-0 rounded-md border border-desk-border px-2 py-0.5 text-[10px] text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                    >
+                      {t("dispatch.releaseSlot")}
+                    </button>
+                  )}
                   {w.taskId && (
                     <button
                       type="button"
@@ -328,6 +491,155 @@ export const DispatchModal: React.FC = () => {
                   )}
                 </div>
               ))}
+            </section>
+          )}
+          </>)}
+
+          {tab !== "wave" && error && (
+            <div className="flex items-start gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-pre-wrap break-words">{error}</span>
+            </div>
+          )}
+          {tab !== "wave" && notice && (
+            <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+              {notice}
+            </div>
+          )}
+
+          {tab === "prs" && (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <p className="text-[11px] text-slate-400">{t("dispatch.prsHint")}</p>
+                <button
+                  type="button"
+                  disabled={!repoPath.trim() || busy !== null}
+                  onClick={() => void loadPrs()}
+                  className="inline-flex items-center gap-1 rounded-md border border-desk-border px-2 py-1 text-[11px] text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {t("dispatch.refresh")}
+                </button>
+              </div>
+              {prs && prs.length === 0 && <p className="text-slate-500">{t("dispatch.noPrs")}</p>}
+              {(prs ?? []).map((pr) => (
+                <div key={pr.number} className="space-y-1.5 rounded-md border border-desk-border bg-desk-panel/40 px-3 py-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="truncate font-semibold text-white">
+                        #{pr.number} {pr.title}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-slate-400">
+                        {pr.branch} · CI {pr.ci}
+                        {pr.needsHumanReview ? " · claude-required" : ""}
+                      </div>
+                    </div>
+                    <a
+                      href={pr.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="shrink-0 text-slate-400 hover:text-white"
+                      title={pr.url}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                  {pr.blockers.length > 0 && (
+                    <ul className="list-disc pl-4 text-[10px] text-amber-200/80">
+                      {pr.blockers.map((b) => (
+                        <li key={b}>{b}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {pr.needsHumanReview && (
+                      <label className="flex items-center gap-1.5 text-[10px] text-amber-200">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(confirmed[pr.number])}
+                          onChange={(e) =>
+                            setConfirmed((prev) => ({ ...prev, [pr.number]: e.target.checked }))
+                          }
+                        />
+                        {t("dispatch.confirmReviewed")}
+                      </label>
+                    )}
+                    {pr.mergeState === "BEHIND" && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void updateBranch(pr)}
+                        className="rounded-md border border-desk-border px-2 py-0.5 text-[10px] text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                      >
+                        {t("dispatch.updateBranch")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        busy !== null ||
+                        !pr.readyToMerge ||
+                        (pr.needsHumanReview && !confirmed[pr.number])
+                      }
+                      onClick={() => void merge(pr)}
+                      className="ml-auto inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                    >
+                      <GitMerge className="h-3 w-3" />
+                      {busy === `merge-${pr.number}` ? t("dispatch.merging") : t("dispatch.merge")}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {tab === "agents" && (
+            <section className="space-y-2">
+              <p className="text-[11px] text-slate-400">{t("dispatch.agentsHint")}</p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-slate-400">
+                    <tr>
+                      <th className="py-1 pr-2 font-medium">{t("dispatch.colAgent")}</th>
+                      <th className="py-1 pr-2 font-medium">{t("dispatch.colStatus")}</th>
+                      <th className="py-1 pr-2 text-right font-medium">{t("dispatch.colTurns")}</th>
+                      <th className="py-1 pr-2 text-right font-medium">{t("dispatch.colBusy")}</th>
+                      <th className="py-1 pr-2 text-right font-medium">{t("dispatch.colTokens")}</th>
+                      <th className="py-1 pr-2 text-right font-medium">{t("dispatch.colErrors")}</th>
+                      <th className="py-1" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {usage.map((u) => (
+                      <tr key={u.agentId} className="border-t border-desk-border">
+                        <td className="max-w-[14rem] truncate py-1.5 pr-2 text-slate-100">{u.agentName}</td>
+                        <td className="py-1.5 pr-2 text-slate-400">
+                          {u.paused ? t("dispatch.paused") : (u.status ?? "-")}
+                        </td>
+                        <td className="py-1.5 pr-2 text-right font-mono">{u.turns}</td>
+                        <td className="py-1.5 pr-2 text-right font-mono">{Math.round(u.busyMs / 60000)}m</td>
+                        <td className="py-1.5 pr-2 text-right font-mono">
+                          {(u.inputTokens / 1000).toFixed(1)}k / {(u.outputTokens / 1000).toFixed(1)}k
+                        </td>
+                        <td className="py-1.5 pr-2 text-right font-mono">
+                          {u.errors + u.rateLimits}
+                        </td>
+                        <td className="py-1.5 text-right">
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void togglePause(u)}
+                            className="inline-flex items-center gap-1 rounded-md border border-desk-border px-2 py-0.5 text-[10px] text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                          >
+                            {u.paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                            {u.paused ? t("dispatch.resume") : t("dispatch.pause")}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </section>
           )}
         </div>

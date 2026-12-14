@@ -483,6 +483,7 @@ pub fn plan_wave(
     tasks: &[TaskSpec],
     board: &StatusBoard,
     worktree_task_ids: &HashSet<String>,
+    studio_leases: &HashMap<String, String>,
     date: &str,
 ) -> WavePlan {
     let mut warnings: Vec<String> = Vec::new();
@@ -598,23 +599,40 @@ pub fn plan_wave(
         .iter()
         .filter(|s| s.slot.trim().parse::<u16>().is_ok())
         .collect();
-    let held_numbered = numbered.iter().filter(|s| !s.is_free()).count() as u32;
+    // A slot is held if STATUS.md says so OR a task worktree holds a lease on it
+    // (`studio_leases`: slot -> task id; leases die with their worktree).
+    let mut held: HashSet<String> = numbered
+        .iter()
+        .filter(|s| !s.is_free())
+        .map(|s| s.slot.trim().to_string())
+        .collect();
+    for (slot, task) in studio_leases {
+        let shown_free = numbered
+            .iter()
+            .any(|s| s.slot.trim() == slot.as_str() && s.is_free());
+        if shown_free {
+            warnings.push(format!(
+                "Studio slot {slot} is held by {task}'s worktree but STATUS.md shows it free — update STATUS.md"
+            ));
+        }
+        held.insert(slot.clone());
+    }
     if numbered.is_empty() {
         for n in 1..=studio_slots {
-            free_slots.push((n.to_string(), ROJO_PORT_BASE + n as u16));
+            if !held.contains(&n.to_string()) {
+                free_slots.push((n.to_string(), ROJO_PORT_BASE + n as u16));
+            }
         }
     } else {
         for s in &numbered {
-            if s.is_free() {
-                let n: u16 = s.slot.trim().parse().unwrap_or(0);
-                free_slots.push((
-                    s.slot.trim().to_string(),
-                    s.rojo_port.unwrap_or(ROJO_PORT_BASE + n),
-                ));
+            let slot = s.slot.trim().to_string();
+            if !held.contains(&slot) {
+                let n: u16 = slot.parse().unwrap_or(0);
+                free_slots.push((slot, s.rojo_port.unwrap_or(ROJO_PORT_BASE + n)));
             }
         }
     }
-    let studio_in_use = held_numbered.max(studio_running);
+    let studio_in_use = (held.len() as u32).max(studio_running);
     let mut studio_budget = studio_slots.saturating_sub(studio_in_use);
     free_slots.truncate(studio_budget as usize);
 
@@ -996,12 +1014,7 @@ mod tests {
 
     #[test]
     fn wave_one_after_t001_matches_kit_plan() {
-        let plan = plan_wave(
-            &kit_tasks(),
-            &parse_status_md(STATUS),
-            &HashSet::new(),
-            "2026-12-14",
-        );
+        let plan = plan_wave(&kit_tasks(), &parse_status_md(STATUS), &HashSet::new(), &HashMap::new(), "2026-12-14");
         let ids: Vec<&str> = plan.entries.iter().map(|e| e.task_id.as_str()).collect();
         assert_eq!(ids, vec!["T-002", "T-007", "T-008", "T-009"]);
         let t2 = &plan.entries[0];
@@ -1023,12 +1036,7 @@ mod tests {
             "| T-001 | Project setup | T | – | default | – | done |",
             "| T-001 | Project setup | T | – | default | – | done |",
         );
-        let plan = plan_wave(
-            &kit_tasks(),
-            &parse_status_md(&status),
-            &HashSet::new(),
-            "d",
-        );
+        let plan = plan_wave(&kit_tasks(), &parse_status_md(&status), &HashSet::new(), &HashMap::new(), "d");
         let ids: Vec<&str> = plan.entries.iter().map(|e| e.task_id.as_str()).collect();
         // One implementer allowed: T-002 goes, T-007/T-008 wait; Claude's T-009 is not counted.
         assert_eq!(ids, vec!["T-002", "T-009"]);
@@ -1043,7 +1051,7 @@ mod tests {
             .replace("| T-010 | Net runtime + rate limiter | S | yes | claude-required | T-009 | ready |", "| T-010 | Net runtime | S | yes | claude-required | – | ready |");
         let mut tasks = kit_tasks();
         tasks[6].depends_on.clear();
-        let plan2 = plan_wave(&tasks, &parse_status_md(&st2), &HashSet::new(), "d");
+        let plan2 = plan_wave(&tasks, &parse_status_md(&st2), &HashSet::new(), &HashMap::new(), "d");
         let h = plan2
             .held_back
             .iter()
@@ -1061,7 +1069,7 @@ mod tests {
                 "| 2 | 34872 | free | | |",
                 "| 2 | 34872 | agy-2 | T-0yy | |",
             );
-        let plan3 = plan_wave(&kit_tasks(), &parse_status_md(&st3), &HashSet::new(), "d");
+        let plan3 = plan_wave(&kit_tasks(), &parse_status_md(&st3), &HashSet::new(), &HashMap::new(), "d");
         assert!(plan3
             .held_back
             .iter()
@@ -1074,13 +1082,13 @@ mod tests {
             "| T-001 | Project setup | T | – | default | – | done |",
             "| T-001 | Project setup | T | – | default | – | ready |",
         );
-        let plan = plan_wave(&kit_tasks(), &parse_status_md(&st), &HashSet::new(), "d");
+        let plan = plan_wave(&kit_tasks(), &parse_status_md(&st), &HashSet::new(), &HashMap::new(), "d");
         let ids: Vec<&str> = plan.entries.iter().map(|e| e.task_id.as_str()).collect();
         assert_eq!(ids, vec!["T-001"], "Wave 0 is T-001 alone");
 
         let mut wt = HashSet::new();
         wt.insert("T-001".to_string());
-        let plan2 = plan_wave(&kit_tasks(), &parse_status_md(&st), &wt, "d");
+        let plan2 = plan_wave(&kit_tasks(), &parse_status_md(&st), &wt, &HashMap::new(), "d");
         assert!(plan2.entries.is_empty());
         assert_eq!(plan2.running, vec!["T-001"]);
         assert!(plan2.warnings.iter().any(|w| w.contains("worktree exists")));
@@ -1102,6 +1110,20 @@ mod tests {
         assert_eq!(t4.depends_on, vec!["T-009"]);
         let t11 = parse_task_file("T-011.md", "# T-011 — Sim\n**Touches:** `tools/sim/`\n**Needs Studio:** no\n**Depends on:** T-003, T-004\n");
         assert_eq!(t11.depends_on, vec!["T-003", "T-004"]);
+    }
+
+    #[test]
+    fn worktree_studio_lease_blocks_slot_even_if_status_says_free() {
+        let mut leases = HashMap::new();
+        leases.insert("1".to_string(), "T-0xx".to_string());
+        let plan = plan_wave(&kit_tasks(), &parse_status_md(STATUS), &HashSet::new(), &leases, "d");
+        let t2 = plan.entries.iter().find(|e| e.task_id == "T-002").expect("T-002 planned");
+        assert_eq!(t2.studio_slot.as_deref(), Some("2"));
+        assert_eq!(t2.rojo_port, Some(34872));
+        assert!(plan.warnings.iter().any(|w| w.contains("slot 1 is held by T-0xx")));
+        leases.insert("2".to_string(), "T-0yy".to_string());
+        let plan2 = plan_wave(&kit_tasks(), &parse_status_md(STATUS), &HashSet::new(), &leases, "d");
+        assert!(plan2.held_back.iter().any(|h| h.task_id == "T-002" && h.reason.contains("STUDIO_SLOTS")));
     }
 
     #[test]

@@ -935,10 +935,14 @@ fn check_destructive_segment(
                 .filter(|a| !a.starts_with('-'))
                 .take(2)
                 .collect();
-            if sub.first() == Some(&"pr") && sub.get(1) == Some(&"merge") && has("--admin") {
+            if sub.first() == Some(&"pr") && sub.get(1) == Some(&"merge") {
                 return Err(destructive(
                     full_command,
-                    "`gh pr merge --admin` bypasses branch protection",
+                    if has("--admin") {
+                        "`gh pr merge --admin` bypasses branch protection"
+                    } else {
+                        "agents do not merge PRs; the human merges from AgentDesk's PR panel, one at a time"
+                    },
                 ));
             }
             if sub.get(1) == Some(&"delete") && matches!(sub.first(), Some(&"repo") | Some(&"release")) {
@@ -1577,6 +1581,7 @@ mod tests {
             "git filter-branch --tree-filter x HEAD",
             "git stash clear",
             "gh pr merge 12 --admin --squash",
+            "gh pr merge 12 --squash",
             "gh repo delete owner/mech --yes",
             "gh api -X DELETE repos/o/r/git/refs/heads/main",
             "rojo upload --asset_id 1 --api_key k",
@@ -1605,7 +1610,7 @@ mod tests {
             "git checkout -- src/client/HUD.luau",
             "gh pr create --fill --base main",
             "gh pr checks 12",
-            "gh pr merge 12 --squash",
+            "gh pr update-branch 12",
             "rojo build -o build.rbxl",
             "rojo serve --port 34871",
             "lune run tests/run.luau",

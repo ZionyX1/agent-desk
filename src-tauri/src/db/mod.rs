@@ -515,6 +515,7 @@ mod tests {
                     on_rate_limit_hit: true,
                 },
                 api_key_adapter_enabled: false,
+                stream_idle_timeout_secs: 5,
             })
             .unwrap();
 

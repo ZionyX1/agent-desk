@@ -102,6 +102,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     onRateLimitHit: true,
   },
   apiKeyAdapterEnabled: false,
+  streamIdleTimeoutSecs: 300,
 };
 
 const DEFAULT_COMPLIANCE: ComplianceStatus = {

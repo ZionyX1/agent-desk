@@ -132,6 +132,63 @@ fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
     p
 }
 
+/// The private git dir of a linked worktree (`<main>/.git/worktrees/<name>`). Git deletes it
+/// when the worktree is removed, so anything AgentDesk stores there is released with it.
+pub fn linked_worktree_private_gitdir(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let dir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        workspace.join(raw)
+    };
+    dir.is_dir().then_some(dir)
+}
+
+const STUDIO_LEASE_FILE: &str = "agentdesk-studio-slot.json";
+
+/// A Studio slot held by a task worktree (PARALLEL.md §4: slot n ↔ Rojo port 3487n).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioLease {
+    pub slot: String,
+    pub rojo_port: u16,
+    pub since: String,
+}
+
+/// Records the worktree's Studio slot. Lives in the worktree's private git dir, so removing
+/// the worktree releases the slot automatically, even after a crash.
+pub fn write_studio_lease(workspace: &Path, lease: &StudioLease) -> Result<(), String> {
+    let dir = linked_worktree_private_gitdir(workspace)
+        .ok_or_else(|| format!("{} is not a linked git worktree", workspace.display()))?;
+    let json = serde_json::to_string_pretty(lease).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(STUDIO_LEASE_FILE), json).map_err(|e| e.to_string())
+}
+
+pub fn read_studio_lease(workspace: &Path) -> Option<StudioLease> {
+    let dir = linked_worktree_private_gitdir(workspace)?;
+    let text = std::fs::read_to_string(dir.join(STUDIO_LEASE_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Releases a slot early (task done with Studio but the worktree stays).
+pub fn clear_studio_lease(workspace: &Path) -> Result<bool, String> {
+    let Some(dir) = linked_worktree_private_gitdir(workspace) else {
+        return Ok(false);
+    };
+    let f = dir.join(STUDIO_LEASE_FILE);
+    if f.exists() {
+        std::fs::remove_file(&f).map_err(|e| e.to_string())?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Parses `git worktree list --porcelain`.
 pub fn parse_worktree_porcelain(text: &str) -> Vec<WorktreeInfo> {
     let mut out: Vec<WorktreeInfo> = Vec::new();
@@ -379,6 +436,12 @@ mod tests {
         assert!(!common.to_string_lossy().starts_with(r"\\?\"));
         assert!(linked_worktree_common_dir(&repo).is_none());
 
+        // Studio slot lease lives in the worktree's private git dir.
+        let lease = StudioLease { slot: "1".into(), rojo_port: 34871, since: "t".into() };
+        write_studio_lease(&wt, &lease).unwrap();
+        assert_eq!(read_studio_lease(&wt), Some(lease.clone()));
+        assert!(write_studio_lease(&repo, &lease).is_err());
+
         // A second create for the same task is refused.
         assert!(
             create_task_worktree(&repo, "T-002", "spike/T-002-movement", "main")
@@ -408,8 +471,10 @@ mod tests {
             ],
         )
         .await;
+        let private_dir = linked_worktree_private_gitdir(&wt).unwrap();
         remove_task_worktree(&repo, "T-002").await.unwrap();
         assert!(!wt.exists());
+        assert!(!private_dir.exists(), "removing the worktree releases its Studio lease");
         assert!(branch_exists(&repo, "spike/T-002-movement").await.unwrap());
 
         // Re-creating resumes the existing branch.
@@ -417,6 +482,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w2.branch.as_deref(), Some("spike/T-002-movement"));
+        assert_eq!(read_studio_lease(&wt), None);
+        write_studio_lease(&wt, &lease).unwrap();
+        assert!(clear_studio_lease(&wt).unwrap());
+        assert_eq!(read_studio_lease(&wt), None);
         assert!(worktree_path_for(&repo, "T-002").join("wip.luau").exists());
     }
 }

@@ -327,6 +327,14 @@ pub fn run() {
             commands::list_task_worktrees,
             commands::create_task_worktree,
             commands::remove_task_worktree,
+            commands::list_studio_leases,
+            commands::release_studio_slot,
+            commands::list_pull_requests,
+            commands::merge_pull_request,
+            commands::update_pull_request_branch,
+            commands::set_agent_paused,
+            commands::agent_usage_summary,
+            commands::create_daily_summary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AgentDesk");

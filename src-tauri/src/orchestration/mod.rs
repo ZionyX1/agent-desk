@@ -2,6 +2,8 @@
 //! game repo): a read-only task/STATUS.md parser with a deterministic dispatch-wave planner, and
 //! a git worktree manager (one task = one branch = one worktree).
 
+pub mod github;
+pub mod summary;
 pub mod tasks;
 pub mod worktree;
 

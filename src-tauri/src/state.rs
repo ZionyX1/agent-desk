@@ -56,6 +56,8 @@ pub struct AppState {
     pub active_turn_pumps: Arc<RwLock<HashMap<String, ActiveTurnPump>>>,
     /// Cancellation broadcast for the background cron scheduler loop (signaled on Quit/Exit).
     pub scheduler_cancel_tx: watch::Sender<bool>,
+    /// Agents the user paused: no new turns start until resumed (running turns finish).
+    pub paused_agents: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl AppState {
@@ -138,6 +140,7 @@ impl AppState {
         let settings = db.get_settings().unwrap_or_default();
         let limiter = UsageLimiter::new(settings.concurrency_cap, settings.daily_schedule_cap);
         backends.set_api_key_adapter_enabled(settings.api_key_adapter_enabled);
+        crate::backends::set_stream_idle_timeout_secs(settings.stream_idle_timeout_secs);
 
         let (scheduler_cancel_tx, _) = watch::channel(false);
 
@@ -152,7 +155,43 @@ impl AppState {
             channel_cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             active_turn_pumps: Arc::new(RwLock::new(HashMap::new())),
             scheduler_cancel_tx,
+            paused_agents: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Single entry point for starting a CLI turn: refuses agents the user paused, then applies
+    /// the concurrency cap and rate-limit pauses.
+    pub fn acquire_session(
+        &self,
+        agent: &crate::models::Agent,
+        thread_id: &str,
+    ) -> Result<compliance::SessionPermit, compliance::ComplianceError> {
+        if self.is_agent_paused(&agent.id) {
+            return Err(compliance::ComplianceError::AgentPausedByUser {
+                agent_name: agent.name.clone(),
+            });
+        }
+        self.limiter
+            .try_acquire_session(&agent.id, Some(agent.backend), thread_id)
+    }
+
+    pub fn is_agent_paused(&self, agent_id: &str) -> bool {
+        self.paused_agents
+            .lock()
+            .map(|set| set.contains(agent_id))
+            .unwrap_or(false)
+    }
+
+    /// Pauses (`true`) or resumes (`false`) an agent. Returns the new paused state.
+    pub fn set_agent_paused(&self, agent_id: &str, paused: bool) -> bool {
+        if let Ok(mut set) = self.paused_agents.lock() {
+            if paused {
+                set.insert(agent_id.to_string());
+            } else {
+                set.remove(agent_id);
+            }
+        }
+        self.is_agent_paused(agent_id)
     }
 
     /// Synchronizes in-memory settings, `UsageLimiter` caps, and optional API-key adapter toggle.
@@ -161,6 +200,7 @@ impl AppState {
             .update_caps(settings.concurrency_cap, settings.daily_schedule_cap);
         self.backends
             .set_api_key_adapter_enabled(settings.api_key_adapter_enabled);
+        crate::backends::set_stream_idle_timeout_secs(settings.stream_idle_timeout_secs);
         let mut guard = self.settings.write().await;
         *guard = settings;
     }
@@ -530,5 +570,41 @@ impl AppState {
             }
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use crate::models::{Agent, AgentStatus, AgentToolConfig, BackendKind};
+
+    #[test]
+    fn paused_agent_cannot_start_a_turn_until_resumed() {
+        let state = AppState::with_database(Database::open_in_memory().unwrap());
+        let agent = Agent {
+            id: "a1".into(),
+            name: "agy Implementer · T-002".into(),
+            avatar: String::new(),
+            role_prompt: String::new(),
+            backend: BackendKind::Agy,
+            model: String::new(),
+            workspace_path: "/tmp".into(),
+            memory_file_path: String::new(),
+            tool_config: AgentToolConfig::default(),
+            auto_approve_readonly: true,
+            autonomous_mode: false,
+            status: AgentStatus::Idle,
+            rate_limit_reset_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(state.set_agent_paused("a1", true));
+        assert!(matches!(
+            state.acquire_session(&agent, "t1"),
+            Err(compliance::ComplianceError::AgentPausedByUser { .. })
+        ));
+        assert!(!state.set_agent_paused("a1", false));
+        let permit = state.acquire_session(&agent, "t1").expect("runs after resume");
+        drop(permit);
     }
 }

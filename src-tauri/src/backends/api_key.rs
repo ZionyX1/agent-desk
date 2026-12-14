@@ -38,7 +38,6 @@ pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const HTTP_STATUS_MARKER: &str = "__AGENTDESK_HTTP_STATUS__:";
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const DEFAULT_API_KEY_MODELS: &[&str] = &[
     "claude-sonnet-4-5-20250929",
@@ -453,7 +452,7 @@ impl HttpStreamTransport for CurlStreamTransport {
         let mut rl_reset_header: Option<String> = None;
 
         loop {
-            let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+            let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
@@ -465,7 +464,7 @@ impl HttpStreamTransport for CurlStreamTransport {
                     terminate_child(&mut child).await;
                     return Err(format!(
                         "API-key streaming request timed out after {}s with no response data.",
-                        STREAM_IDLE_TIMEOUT.as_secs()
+                        crate::backends::stream_idle_timeout().as_secs()
                     ));
                 }
                 next = lines.next_line() => {

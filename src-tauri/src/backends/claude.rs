@@ -56,7 +56,6 @@ const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 pub fn official_install_command() -> &'static str {
@@ -1012,7 +1011,7 @@ async fn run_claude_turn(mut child: Child, mut ctx: TurnTaskContext) {
         && !stdin_closed_before_turn
         && io_error_detail.is_none()
     {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -1160,7 +1159,7 @@ async fn run_claude_turn(mut child: Child, mut ctx: TurnTaskContext) {
         let detail = if timed_out {
             format!(
                 "Claude Code CLI stopped responding for {}s and was terminated. Try sending your request again.",
-                STREAM_IDLE_TIMEOUT.as_secs()
+                crate::backends::stream_idle_timeout().as_secs()
             )
         } else if !stderr_text.is_empty() {
             if looks_like_claude_auth_error(&stderr_text) {

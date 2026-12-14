@@ -129,6 +129,14 @@ export const TAURI_COMMANDS = {
   LIST_TASK_WORKTREES: "list_task_worktrees",
   CREATE_TASK_WORKTREE: "create_task_worktree",
   REMOVE_TASK_WORKTREE: "remove_task_worktree",
+  LIST_STUDIO_LEASES: "list_studio_leases",
+  RELEASE_STUDIO_SLOT: "release_studio_slot",
+  LIST_PULL_REQUESTS: "list_pull_requests",
+  MERGE_PULL_REQUEST: "merge_pull_request",
+  UPDATE_PULL_REQUEST_BRANCH: "update_pull_request_branch",
+  SET_AGENT_PAUSED: "set_agent_paused",
+  AGENT_USAGE_SUMMARY: "agent_usage_summary",
+  CREATE_DAILY_SUMMARY: "create_daily_summary",
 } as const;
 
 export type TauriCommandName =
@@ -429,6 +437,8 @@ export interface AppSettings {
   minimizeToTray: boolean;
   notifications: NotificationSettings;
   apiKeyAdapterEnabled: boolean;
+  /** Seconds a CLI turn may stay silent before it is stopped as hung (60–3600). */
+  streamIdleTimeoutSecs: number;
 }
 
 // ============================================================================
@@ -744,6 +754,48 @@ export interface CreateTaskWorktreeInput {
   repoPath: string;
   taskId: string;
   templateAgentId?: string | null;
+}
+
+export interface StudioLease {
+  slot: string;
+  rojoPort: number;
+  since: string;
+}
+
+export type CiState = "success" | "pending" | "failure" | "none";
+
+export interface PullRequestInfo {
+  number: number;
+  title: string;
+  branch: string;
+  base: string;
+  taskId: string | null;
+  url: string;
+  labels: string[];
+  isDraft: boolean;
+  mergeable: string;
+  mergeState: string;
+  ci: CiState;
+  failingChecks: string[];
+  needsHumanReview: boolean;
+  readyToMerge: boolean;
+  blockers: string[];
+}
+
+export interface AgentUsageRow {
+  agentId: string;
+  agentName: string;
+  backend: string | null;
+  status: string | null;
+  paused: boolean;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  busyMs: number;
+  errors: number;
+  rateLimits: number;
+  lastActivity: string | null;
 }
 
 export interface CreatedTaskWorktree {
@@ -1102,5 +1154,37 @@ export interface TauriCommandMap {
   remove_task_worktree: {
     args: { repoPath: string; taskId: string };
     result: void;
+  };
+  list_studio_leases: {
+    args: { repoPath: string };
+    result: [string, StudioLease][];
+  };
+  release_studio_slot: {
+    args: { repoPath: string; taskId: string };
+    result: boolean;
+  };
+  list_pull_requests: {
+    args: { repoPath: string };
+    result: PullRequestInfo[];
+  };
+  merge_pull_request: {
+    args: { repoPath: string; number: number; humanConfirmed: boolean };
+    result: PullRequestInfo;
+  };
+  update_pull_request_branch: {
+    args: { repoPath: string; number: number };
+    result: void;
+  };
+  set_agent_paused: {
+    args: { agentId: string; paused: boolean };
+    result: boolean;
+  };
+  agent_usage_summary: {
+    args: Record<string, never>;
+    result: AgentUsageRow[];
+  };
+  create_daily_summary: {
+    args: { repoPath: string | null };
+    result: InboxItem;
   };
 }

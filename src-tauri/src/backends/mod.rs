@@ -85,6 +85,24 @@ pub fn backend_display_name(kind: BackendKind) -> &'static str {
     }
 }
 
+static STREAM_IDLE_TIMEOUT_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(crate::models::DEFAULT_STREAM_IDLE_TIMEOUT_SECS as u64);
+
+/// How long a running CLI turn may stay silent before it is treated as hung (Settings).
+pub fn stream_idle_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        STREAM_IDLE_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Updates the idle watchdog used by every adapter (clamped to 60..=3600 seconds).
+pub fn set_stream_idle_timeout_secs(secs: u32) {
+    STREAM_IDLE_TIMEOUT_SECS.store(
+        u64::from(secs.clamp(60, 3600)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Terminates the whole process tree rooted at `pid` on Windows.
 ///
 /// `Child::kill` only ends the direct child. On Windows the CLIs are often launched through

@@ -159,6 +159,17 @@ All application state (agents, channels, threads, messages, activity logs, sched
 
 ---
 
+## Running a mech-agent-kit repo (Dispatch & Worktrees)
+
+For a game repo that follows mech-agent-kit (`AGENTS.md`, `docs/PARALLEL.md`, `docs/STATUS.md`, `docs/tasks/`), open **Dispatch & Worktrees** in the sidebar and pick the repo's main checkout.
+
+- **Wave & worktrees:** AgentDesk reads `docs/STATUS.md` and the task files (it never writes them) and proposes the next wave: no overlapping `Touches`, every `Depends on` merged, at most `STUDIO_SLOTS` Studio tasks, implementers within "Implementers allowed now", fewer than 4 PRs waiting. **Go** creates `../mech-wt/<task>` on the task branch, leases its Studio slot (Rojo port `3487<n>`) and, with a template agent selected, a worktree-scoped implementer whose role prompt has `T-XXX` replaced. **Remove** never uses `--force`; the branch is kept and the Studio lease is released with the worktree.
+- **Pull requests:** open PRs via your own `gh` sign-in, with CI state and blockers. Merge one at a time (squash) when CI is green and there is no conflict; `claude-required` PRs also need the "reviewed" tick. Agents cannot run `gh pr merge` themselves.
+- **Agents today:** turns, busy time, tokens and errors per agent; **Pause** stops new turns for an agent until resumed.
+- **Daily summary:** a Thai summary of agents, tasks and PRs, added to the Inbox.
+
+Guards that apply to every agent, autonomous mode included: no force-push, push to `main`, `git reset --hard`, `git clean -f`, `branch -D`, `gh pr merge`, `rojo upload` or Roblox Open Cloud calls. These are command-line checks, so keep GitHub branch protection on `main` as well. The Memory tab and Projects refuse to edit `AGENTS.md`/`CLAUDE.md` in such a repo. Settings → Usage caps holds the concurrency cap (set it to about 6 for 3 implementers + reviewer) and the hang watchdog. Add Roblox Studio MCP for Claude Code with scope **user** so every worktree sees it.
+
 ## How AgentDesk Stays Within the Providers' Terms
 
 AgentDesk is designed as a **personal, single-user local GUI wrapper** around the official CLIs installed on your own computer. Every hard compliance requirement is enforced in Rust code and verified by automated unit tests on every build and CI run.

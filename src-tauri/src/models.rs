@@ -524,6 +524,16 @@ pub struct AppSettings {
     pub notifications: NotificationSettings,
     /// Optional API-key adapter (off by default per DESIGN.md §2.4).
     pub api_key_adapter_enabled: bool,
+    /// Seconds a CLI turn may produce no output before it is treated as hung and stopped
+    /// (default 300, range 60..=3600). Raise it for long silent builds or Studio playtests.
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u32,
+}
+
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u32 = 300;
+
+fn default_stream_idle_timeout_secs() -> u32 {
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECS
 }
 
 impl Default for AppSettings {
@@ -537,6 +547,7 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             notifications: NotificationSettings::default(),
             api_key_adapter_enabled: false,
+            stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
         }
     }
 }

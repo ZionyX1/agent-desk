@@ -735,6 +735,7 @@ function createInitialMockState(): MockState {
         onRateLimitHit: true,
       },
       apiKeyAdapterEnabled: false,
+      streamIdleTimeoutSecs: 300,
     },
     activeTimers: {},
     listeners: {},
@@ -2938,6 +2939,14 @@ async function mockInvoke<K extends TauriCommandName>(
     case TAURI_COMMANDS.LIST_TASK_WORKTREES:
     case TAURI_COMMANDS.CREATE_TASK_WORKTREE:
     case TAURI_COMMANDS.REMOVE_TASK_WORKTREE:
+    case TAURI_COMMANDS.LIST_STUDIO_LEASES:
+    case TAURI_COMMANDS.RELEASE_STUDIO_SLOT:
+    case TAURI_COMMANDS.LIST_PULL_REQUESTS:
+    case TAURI_COMMANDS.MERGE_PULL_REQUEST:
+    case TAURI_COMMANDS.UPDATE_PULL_REQUEST_BRANCH:
+    case TAURI_COMMANDS.SET_AGENT_PAUSED:
+    case TAURI_COMMANDS.AGENT_USAGE_SUMMARY:
+    case TAURI_COMMANDS.CREATE_DAILY_SUMMARY:
       throw new Error(
         "Dispatch and git worktrees need the AgentDesk desktop app (not available in browser preview).",
       );
