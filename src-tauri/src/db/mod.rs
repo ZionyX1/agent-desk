@@ -517,6 +517,7 @@ mod tests {
                 api_key_adapter_enabled: false,
                 stream_idle_timeout_secs: 5,
                 automated_mode: true,
+                auto_merge_repo_path: String::new(),
             })
             .unwrap();
 

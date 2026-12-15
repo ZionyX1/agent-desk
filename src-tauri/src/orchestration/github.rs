@@ -257,6 +257,39 @@ pub async fn list_pull_requests(
         .unwrap_or_default())
 }
 
+/// The blocker added when a PR reports no CI checks at all.
+pub fn is_missing_ci_blocker(b: &str) -> bool {
+    b.starts_with("no CI checks reported")
+}
+
+/// True when `origin/main` of `repo` has any GitHub Actions workflow file (CI exists).
+pub async fn repo_has_workflows(repo: &Path) -> bool {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(repo).stdin(Stdio::null()).kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    };
+    let _ = tokio::time::timeout(GH_TIMEOUT, git(&["fetch", "-q", "origin", "main"]).output()).await;
+    let out = tokio::time::timeout(
+        GH_TIMEOUT,
+        git(&["ls-tree", "-r", "--name-only", "origin/main", "--", ".github/workflows"]).output(),
+    )
+    .await
+    .unwrap_or_else(|_| Err(std::io::Error::other("git timed out")));
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.ends_with(".yml") || l.ends_with(".yaml")),
+        // Unknown: assume CI exists so a missing-check PR is never merged blindly.
+        _ => true,
+    }
+}
+
 /// One PR, re-read from GitHub now.
 pub async fn view_pull_request(
     repo: &Path,
@@ -282,6 +315,7 @@ pub async fn merge_pull_request(
     human_confirmed: bool,
     task_tiers: &HashMap<String, String>,
     expected_head: Option<&str>,
+    allow_missing_ci: bool,
 ) -> Result<PullRequestInfo, String> {
     let _queue = merge_lock()
         .try_lock()
@@ -291,10 +325,15 @@ pub async fn merge_pull_request(
     let v: JsonValue =
         serde_json::from_str(&out).map_err(|e| format!("Unexpected `gh pr view` output: {e}"))?;
     let pr = parse_pull_request(&v, task_tiers);
-    if !pr.ready_to_merge {
+    let blocking: Vec<&String> = pr
+        .blockers
+        .iter()
+        .filter(|b| !(allow_missing_ci && is_missing_ci_blocker(b)))
+        .collect();
+    if !blocking.is_empty() {
         return Err(format!(
             "PR #{number} cannot be merged: {}",
-            pr.blockers.join("; ")
+            blocking.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("; ")
         ));
     }
     if pr.needs_human_review && !human_confirmed {

@@ -154,3 +154,11 @@ export function compactPath(path: string, maxLen = 36): string {
   if (parts.length <= 2) return `…${path.slice(-(maxLen - 1))}`;
   return `…/${parts.slice(-2).join("/")}`;
 }
+
+/** Agent model for display: `claude-opus-5-5:medium` -> `claude-opus-5-5 · medium`, empty -> `default`. */
+export function formatAgentModel(model: string | null | undefined): string {
+  const m = (model ?? "").trim();
+  if (!m) return "default";
+  const i = m.lastIndexOf(":");
+  return i > 0 ? `${m.slice(0, i)} · ${m.slice(i + 1)}` : m;
+}

@@ -754,6 +754,7 @@ function createInitialMockState(): MockState {
       apiKeyAdapterEnabled: false,
       streamIdleTimeoutSecs: 300,
       automatedMode: false,
+      autoMergeRepoPath: "",
     },
     activeTimers: {},
     listeners: {},

@@ -35,6 +35,7 @@ import {
   formatTimeShort,
   getAvatarStyle,
   getBackendBadgeClass,
+  formatAgentModel,
   getBackendShortLabel,
   getStatusDotClass,
 } from "@/lib/format";
@@ -667,6 +668,12 @@ export const ChatPane: React.FC = () => {
                   className={`inline-flex shrink-0 items-center rounded border px-1.5 py-0 text-[10px] font-medium leading-4 ${getBackendBadgeClass(selectedAgent.backend)}`}
                 >
                   {getBackendShortLabel(selectedAgent.backend)}
+                </span>
+                <span
+                  title={formatAgentModel(selectedAgent.model)}
+                  className="shrink-0 font-mono text-[11px] text-slate-400"
+                >
+                  {formatAgentModel(selectedAgent.model)}
                 </span>
                 <button
                   type="button"

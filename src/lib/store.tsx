@@ -104,6 +104,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   apiKeyAdapterEnabled: false,
   streamIdleTimeoutSecs: 300,
   automatedMode: false,
+  autoMergeRepoPath: "",
 };
 
 const DEFAULT_COMPLIANCE: ComplianceStatus = {
@@ -914,11 +915,20 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
         }
 
         case "agent_turn_started":
-          setThreads((prev) =>
-            prev.map((th) =>
+          setThreads((prev) => {
+            if (!prev.some((th) => th.id === evt.threadId)) {
+              // A thread created by the backend (e.g. a channel work thread): load it.
+              void invokeCommand(TAURI_COMMANDS.LIST_THREADS, { agentId: null })
+                .then((all) => {
+                  if (!disposed) setThreads(all);
+                })
+                .catch(() => undefined);
+              return prev;
+            }
+            return prev.map((th) =>
               th.id === evt.threadId ? { ...th, isRunning: true } : th,
-            ),
-          );
+            );
+          });
           setStreamingByThread((prev) => ({
             ...prev,
             [evt.threadId]: {
