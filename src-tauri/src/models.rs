@@ -15,6 +15,8 @@ pub const EVENT_COMPLIANCE_UPDATED: &str = "agentdesk://compliance-updated";
 pub const EVENT_INBOX_UPDATED: &str = "agentdesk://inbox-updated";
 pub const EVENT_SCHEDULES_UPDATED: &str = "agentdesk://schedules-updated";
 pub const EVENT_PROJECTS_UPDATED: &str = "agentdesk://projects-updated";
+/// Full agent list, emitted when agents are created outside the window (MCP).
+pub const EVENT_AGENTS_UPDATED: &str = "agentdesk://agents-updated";
 
 // ============================================================================
 // Core Enums (serialized as snake_case strings across IPC & SQLite)
@@ -469,6 +471,21 @@ pub struct BackendQuota {
     pub summary: String,
     pub remaining_fraction: Option<f64>,
     pub reset_at: Option<String>,
+    /// True only when every model group is exhausted (the backend cannot run anything).
+    pub is_exhausted: bool,
+    /// Per model-group quota (agy: "Gemini", "Claude and GPT"); empty when the CLI reports one pool.
+    #[serde(default)]
+    pub groups: Vec<QuotaGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaGroup {
+    pub name: String,
+    /// e.g. "5h: 100% · weekly: 0%"
+    pub summary: String,
+    pub remaining_fraction: Option<f64>,
+    pub reset_at: Option<String>,
     pub is_exhausted: bool,
 }
 
@@ -524,6 +541,21 @@ pub struct AppSettings {
     pub notifications: NotificationSettings,
     /// Optional API-key adapter (off by default per DESIGN.md §2.4).
     pub api_key_adapter_enabled: bool,
+    /// Seconds a CLI turn may produce no output before it is treated as hung and stopped
+    /// (default 300, range 60..=3600). Raise it for long silent builds or Studio playtests.
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u32,
+    /// App-wide Automated mode (off by default): every agent auto-approves tool calls, and
+    /// channel handoffs and Team Lead plans apply without asking. The Path Guard, rate-limit
+    /// pauses, concurrency/daily caps and max delegation depth stay enforced.
+    #[serde(default)]
+    pub automated_mode: bool,
+}
+
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u32 = 300;
+
+fn default_stream_idle_timeout_secs() -> u32 {
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECS
 }
 
 impl Default for AppSettings {
@@ -537,6 +569,8 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             notifications: NotificationSettings::default(),
             api_key_adapter_enabled: false,
+            stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            automated_mode: false,
         }
     }
 }
@@ -834,6 +868,11 @@ pub struct AddMcpServerInput {
     #[serde(default)]
     pub args: Vec<String>,
     pub workspace_path: Option<String>,
+    /// Claude Code config scope (`local` | `user` | `project`). `None` keeps the CLI default
+    /// (`local`, which is tied to one folder path and is therefore NOT visible from other
+    /// git worktrees). Use `user` for servers every task worktree needs, e.g. Roblox Studio MCP.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

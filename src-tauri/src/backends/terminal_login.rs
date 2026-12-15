@@ -5,12 +5,16 @@
 //! the CLI's own sign-in flow. AgentDesk never intercepts credentials or tokens.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use crate::backends::format_exit_code;
 use crate::models::BackendKind;
 
+#[cfg(target_os = "macos")]
 const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Describes a native OS terminal command that can be executed (and unit-tested

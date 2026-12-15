@@ -60,6 +60,7 @@ export interface TauriEventPayloadMap {
   [TAURI_EVENTS.INBOX_UPDATED]: InboxItem;
   [TAURI_EVENTS.SCHEDULES_UPDATED]: Schedule[];
   [TAURI_EVENTS.PROJECTS_UPDATED]: Project[];
+  [TAURI_EVENTS.AGENTS_UPDATED]: Agent[];
 }
 
 export type TauriEventName = keyof TauriEventPayloadMap;
@@ -544,10 +545,26 @@ function createInitialMockState(): MockState {
   const backendQuotas: BackendQuota[] = [
     {
       backend: "agy",
-      summary: "5h: 89% · weekly: 97%",
-      remainingFraction: 0.89,
-      resetAt: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+      summary: "Gemini: 5h: 89% · weekly: 97% | Claude and GPT: weekly: 0%",
+      remainingFraction: 0,
+      resetAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
       isExhausted: false,
+      groups: [
+        {
+          name: "Gemini",
+          summary: "5h: 89% · weekly: 97%",
+          remainingFraction: 0.89,
+          resetAt: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+          isExhausted: false,
+        },
+        {
+          name: "Claude and GPT",
+          summary: "weekly: 0%",
+          remainingFraction: 0,
+          resetAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+          isExhausted: true,
+        },
+      ],
     },
   ];
 
@@ -735,6 +752,8 @@ function createInitialMockState(): MockState {
         onRateLimitHit: true,
       },
       apiKeyAdapterEnabled: false,
+      streamIdleTimeoutSecs: 300,
+      automatedMode: false,
     },
     activeTimers: {},
     listeners: {},
@@ -2933,6 +2952,22 @@ async function mockInvoke<K extends TauriCommandName>(
         syncedDirs: [...s.syncedDirs],
       })) as TauriCommandMap[K]["result"];
     }
+
+    case TAURI_COMMANDS.PLAN_DISPATCH_WAVE:
+    case TAURI_COMMANDS.LIST_TASK_WORKTREES:
+    case TAURI_COMMANDS.CREATE_TASK_WORKTREE:
+    case TAURI_COMMANDS.REMOVE_TASK_WORKTREE:
+    case TAURI_COMMANDS.LIST_STUDIO_LEASES:
+    case TAURI_COMMANDS.RELEASE_STUDIO_SLOT:
+    case TAURI_COMMANDS.LIST_PULL_REQUESTS:
+    case TAURI_COMMANDS.MERGE_PULL_REQUEST:
+    case TAURI_COMMANDS.UPDATE_PULL_REQUEST_BRANCH:
+    case TAURI_COMMANDS.SET_AGENT_PAUSED:
+    case TAURI_COMMANDS.AGENT_USAGE_SUMMARY:
+    case TAURI_COMMANDS.CREATE_DAILY_SUMMARY:
+      throw new Error(
+        "Dispatch and git worktrees need the AgentDesk desktop app (not available in browser preview).",
+      );
 
     default:
       throw new Error(`Unsupported IPC command: ${String(command)}`);

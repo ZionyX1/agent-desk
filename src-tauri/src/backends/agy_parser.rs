@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use crate::backends::claude_parser::extract_target_paths;
 use crate::backends::format_exit_code;
 use crate::models::{
-    AgentToolConfig, BackendKind, BackendQuota, MessageAttachment, ToolCategory, UsageInfo,
+    AgentToolConfig, BackendKind, BackendQuota, MessageAttachment, QuotaGroup, ToolCategory, UsageInfo,
 };
 
 pub const DEFAULT_AGY_MODELS: &[&str] = &[
@@ -78,6 +78,7 @@ pub fn parse_agy_usage_json(
                     remaining_fraction: None,
                     reset_at: None,
                     is_exhausted: false,
+                    groups: Vec::new(),
                 },
                 error: None,
             });
@@ -113,6 +114,7 @@ pub fn parse_agy_usage_json(
                 remaining_fraction: None,
                 reset_at: None,
                 is_exhausted: false,
+                groups: Vec::new(),
             },
             error: Some(err_msg),
         });
@@ -124,90 +126,125 @@ pub fn parse_agy_usage_json(
         .and_then(|d| d.get("groups"))
         .and_then(|g| g.as_array());
 
-    let mut min_by_window: BTreeMap<String, f64> = BTreeMap::new();
-    let mut overall_min: Option<f64> = None;
-    let mut is_exhausted = false;
-    let mut earliest_exhausted_reset: Option<String> = None;
-    let mut earliest_any_reset: Option<String> = None;
-
-    if let Some(groups_arr) = groups {
-        for group in groups_arr {
-            let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+    let mut quota_groups: Vec<QuotaGroup> = Vec::new();
+    for (idx, group) in groups.into_iter().flatten().enumerate() {
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        let name = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(short_group_name)
+            .unwrap_or_else(|| format!("Group {}", idx + 1));
+        let mut by_window: BTreeMap<String, f64> = BTreeMap::new();
+        let mut group_min: Option<f64> = None;
+        let mut exhausted = false;
+        let mut exhausted_reset: Option<String> = None;
+        let mut any_reset: Option<String> = None;
+        for bucket in buckets {
+            // A disabled bucket (e.g. the 5h window while the weekly one is spent) does not apply.
+            if bucket.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(frac) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
                 continue;
             };
-            for bucket in buckets {
-                let Some(frac) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
-                    continue;
-                };
-                let clamped = frac.clamp(0.0, 1.0);
-                overall_min = Some(match overall_min {
-                    Some(prev) => prev.min(clamped),
-                    None => clamped,
-                });
-
-                let window = bucket
-                    .get("window")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("quota")
-                    .to_string();
-                min_by_window
-                    .entry(window)
-                    .and_modify(|v| *v = v.min(clamped))
-                    .or_insert(clamped);
-
-                let reset_time = bucket
-                    .get("reset_time")
-                    .and_then(|v| v.as_str())
-                    .filter(|ts| is_valid_reset_time(ts, clamped))
-                    .map(String::from);
-
-                if clamped <= 1e-6 {
-                    is_exhausted = true;
-                    if let Some(ref ts) = reset_time {
-                        earliest_exhausted_reset = pick_earlier_iso(earliest_exhausted_reset, ts);
-                    }
-                } else if let Some(ref ts) = reset_time {
-                    earliest_any_reset = pick_earlier_iso(earliest_any_reset, ts);
+            let clamped = frac.clamp(0.0, 1.0);
+            group_min = Some(group_min.map_or(clamped, |p| p.min(clamped)));
+            let window = bucket
+                .get("window")
+                .and_then(|v| v.as_str())
+                .unwrap_or("quota")
+                .to_string();
+            by_window
+                .entry(window)
+                .and_modify(|v| *v = v.min(clamped))
+                .or_insert(clamped);
+            let reset_time = bucket
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .filter(|ts| is_valid_reset_time(ts, clamped))
+                .map(String::from);
+            if clamped <= 1e-6 {
+                exhausted = true;
+                if let Some(ref ts) = reset_time {
+                    exhausted_reset = pick_earlier_iso(exhausted_reset, ts);
                 }
+            } else if let Some(ref ts) = reset_time {
+                any_reset = pick_earlier_iso(any_reset, ts);
             }
         }
+        if by_window.is_empty() {
+            continue;
+        }
+        quota_groups.push(QuotaGroup {
+            name,
+            summary: window_summary(by_window),
+            remaining_fraction: group_min,
+            reset_at: if exhausted { exhausted_reset.or(any_reset) } else { any_reset },
+            is_exhausted: exhausted,
+        });
     }
 
-    // Format concise summary ordering "5h" before "weekly" and any other windows.
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(f5h) = min_by_window.remove("5h") {
-        parts.push(format!("5h: {}%", (f5h * 100.0).round() as u32));
-    }
-    if let Some(fw) = min_by_window.remove("weekly") {
-        parts.push(format!("weekly: {}%", (fw * 100.0).round() as u32));
-    }
-    for (win, frac) in min_by_window {
-        parts.push(format!("{}: {}%", win, (frac * 100.0).round() as u32));
-    }
-
-    let summary = if parts.is_empty() {
-        "Active".to_string()
-    } else {
-        parts.join(" · ")
+    let is_exhausted = !quota_groups.is_empty() && quota_groups.iter().all(|g| g.is_exhausted);
+    let summary = match quota_groups.as_slice() {
+        [] => "Active".to_string(),
+        [only] => only.summary.clone(),
+        many => many
+            .iter()
+            .map(|g| format!("{}: {}", g.name, g.summary))
+            .collect::<Vec<_>>()
+            .join(" | "),
     };
-
-    let reset_at = if is_exhausted {
-        earliest_exhausted_reset.or(earliest_any_reset)
-    } else {
-        earliest_any_reset
-    };
+    // Backend-level reset: when everything is spent, the first group to come back; otherwise the
+    // earliest reset of any group.
+    let reset_at = quota_groups
+        .iter()
+        .filter_map(|g| g.reset_at.clone())
+        .fold(None, |acc: Option<String>, ts| pick_earlier_iso(acc, &ts));
 
     Ok(AgyUsageParseResult {
         authenticated: true,
         quota: BackendQuota {
             backend: BackendKind::Agy,
             summary,
-            remaining_fraction: overall_min,
+            remaining_fraction: quota_groups
+                .iter()
+                .filter_map(|g| g.remaining_fraction)
+                .reduce(f64::min),
             reset_at,
             is_exhausted,
+            groups: quota_groups,
         },
         error: None,
     })
+}
+
+/// "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude and GPT".
+fn short_group_name(raw: &str) -> String {
+    let t = raw.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.ends_with(" models") && t.len() > 7 {
+        t[..t.len() - 7].trim_end().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// "5h: 89% · weekly: 97%" (5h first, then weekly, then any other window).
+fn window_summary(mut by_window: BTreeMap<String, f64>) -> String {
+    let pct = |f: f64| (f * 100.0).round() as u32;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(f) = by_window.remove("5h") {
+        parts.push(format!("5h: {}%", pct(f)));
+    }
+    if let Some(f) = by_window.remove("weekly") {
+        parts.push(format!("weekly: {}%", pct(f)));
+    }
+    for (win, f) in by_window {
+        parts.push(format!("{}: {}%", win, pct(f)));
+    }
+    parts.join(" · ")
 }
 
 fn is_valid_reset_time(ts: &str, remaining_fraction: f64) -> bool {
@@ -1259,7 +1296,9 @@ mod tests {
         let res = parse_agy_usage_json(Some(0), json, "").unwrap();
         assert!(res.authenticated);
         assert!(!res.quota.is_exhausted);
-        assert_eq!(res.quota.summary, "5h: 89% · weekly: 97%");
+        assert_eq!(res.quota.summary, "Gemini: 5h: 89% · weekly: 97% | Claude and GPT: weekly: 100%");
+        assert_eq!(res.quota.groups.len(), 2);
+        assert_eq!(res.quota.groups[0].name, "Gemini");
         assert!((res.quota.remaining_fraction.unwrap() - 0.89).abs() < 1e-6);
         assert_eq!(
             res.quota.reset_at.as_deref(),
@@ -1291,6 +1330,35 @@ mod tests {
         assert!(res.quota.is_exhausted);
         assert_eq!(res.quota.summary, "5h: 0% · weekly: 50%");
         assert_eq!(res.quota.reset_at.as_deref(), Some("2026-12-08T12:00:00Z"));
+    }
+
+    #[test]
+    fn parse_agy_usage_json_reports_each_group_and_only_all_spent_is_exhausted() {
+        // Shape captured from agy 1.5.30 (2026-12-15): Claude/GPT weekly spent, Gemini weekly nearly spent.
+        let json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.0034,"reset_time":"2026-12-15T06:57:26Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"2026-12-15T07:34:36Z"}]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-15T04:50:15Z"},
+                {"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#;
+        let q = parse_agy_usage_json(Some(0), json, "").unwrap().quota;
+        assert!(!q.is_exhausted, "Gemini still has quota, so agy as a whole is not exhausted");
+        assert_eq!(q.groups.len(), 2);
+        let gem = &q.groups[0];
+        assert_eq!(gem.name, "Gemini");
+        assert_eq!(gem.summary, "5h: 100% · weekly: 0%");
+        assert!(!gem.is_exhausted);
+        let cg = &q.groups[1];
+        assert_eq!(cg.name, "Claude and GPT");
+        assert_eq!(cg.summary, "weekly: 0%", "disabled 5h bucket is skipped");
+        assert!(cg.is_exhausted);
+        assert_eq!(cg.reset_at.as_deref(), Some("2026-12-15T04:50:15Z"));
+
+        // Both groups spent -> backend exhausted.
+        let all_spent = json.replace("0.0034", "0");
+        let q2 = parse_agy_usage_json(Some(0), &all_spent, "").unwrap().quota;
+        assert!(q2.is_exhausted);
     }
 
     #[test]

@@ -29,16 +29,17 @@ use uuid::Uuid;
 use crate::backends::claude_parser::{
     build_initialize_request, build_permission_allow_response, build_permission_deny_response,
     build_user_message, classify_tool, extract_target_paths, is_auto_approvable_readonly,
-    looks_like_claude_auth_error, looks_like_claude_rate_limit_text, parse_auth_status,
-    parse_claude_version, parse_stream_line, ClaudeApiStreamEvent, ClaudeContentBlock,
-    ClaudeControlRequest, ClaudeStreamFrame,
+    claude_quota_from_windows, looks_like_claude_auth_error, looks_like_claude_rate_limit_text,
+    parse_auth_status, parse_claude_version, parse_stream_line, ClaudeApiStreamEvent,
+    ClaudeContentBlock, ClaudeControlRequest, ClaudeStreamFrame, ClaudeUsageWindow,
 };
 use crate::backends::terminal_login::open_login_terminal_for_backend_async;
 use crate::backends::{
     format_exit_code, BackendAdapter, BackendError, ComplianceCheckFn, TurnHandle, TurnRequest,
 };
 use crate::models::{
-    Agent, ApprovalDecision, ApprovalDecisionKind, ApprovalStatus, BackendKind, BackendStatus,
+    Agent, ApprovalDecision, ApprovalDecisionKind, ApprovalStatus, BackendKind, BackendQuota,
+    BackendStatus,
     Message, MessageRole, StreamEvent, ToolApprovalRequest, ToolCallInfo, ToolCategory, UsageInfo,
 };
 
@@ -56,7 +57,6 @@ const INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 pub fn official_install_command() -> &'static str {
@@ -395,7 +395,7 @@ pub fn evaluate_approval_policy(
         return ApprovalPolicyOutcome::ComplianceDenied { reason };
     }
 
-    if agent.autonomous_mode {
+    if agent.autonomous_mode || crate::backends::automated_mode() {
         return ApprovalPolicyOutcome::AutoApprovedAutonomous;
     }
 
@@ -486,6 +486,9 @@ pub struct ClaudeCodeAdapter {
     active_runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     rate_limit: Arc<RwLock<CachedRateLimit>>,
+    /// Last 5h/weekly usage windows seen in a turn's `rate_limit_event` (Claude has no
+    /// non-interactive usage command, and reading its OAuth credentials is forbidden).
+    usage_windows: Arc<RwLock<Vec<ClaudeUsageWindow>>>,
 }
 
 impl ClaudeCodeAdapter {
@@ -495,6 +498,7 @@ impl ClaudeCodeAdapter {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             rate_limit: Arc::new(RwLock::new(CachedRateLimit::default())),
+            usage_windows: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -673,6 +677,7 @@ impl BackendAdapter for ClaudeCodeAdapter {
             active_runs: Arc::clone(&self.active_runs),
             pending_approvals: Arc::clone(&self.pending_approvals),
             rate_limit: Arc::clone(&self.rate_limit),
+            usage_windows: Arc::clone(&self.usage_windows),
             cancel_rx,
         };
 
@@ -784,6 +789,10 @@ impl BackendAdapter for ClaudeCodeAdapter {
             .map_err(BackendError::TerminalLaunchFailed)
     }
 
+    async fn get_quota(&self) -> Option<BackendQuota> {
+        claude_quota_from_windows(&self.usage_windows.read().await, Utc::now().timestamp())
+    }
+
     async fn list_models(&self) -> Vec<String> {
         vec![
             "default".to_string(),
@@ -813,6 +822,7 @@ struct TurnTaskContext {
     active_runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     rate_limit: Arc<RwLock<CachedRateLimit>>,
+    usage_windows: Arc<RwLock<Vec<ClaudeUsageWindow>>>,
     cancel_rx: watch::Receiver<bool>,
 }
 
@@ -1012,7 +1022,7 @@ async fn run_claude_turn(mut child: Child, mut ctx: TurnTaskContext) {
         && !stdin_closed_before_turn
         && io_error_detail.is_none()
     {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -1160,7 +1170,7 @@ async fn run_claude_turn(mut child: Child, mut ctx: TurnTaskContext) {
         let detail = if timed_out {
             format!(
                 "Claude Code CLI stopped responding for {}s and was terminated. Try sending your request again.",
-                STREAM_IDLE_TIMEOUT.as_secs()
+                crate::backends::stream_idle_timeout().as_secs()
             )
         } else if !stderr_text.is_empty() {
             if looks_like_claude_auth_error(&stderr_text) {
@@ -1424,8 +1434,12 @@ async fn handle_stream_frame(
             resets_at_iso,
             rate_limit_type,
             is_rejected,
+            windows,
             ..
         } => {
+            if !windows.is_empty() {
+                *ctx.usage_windows.write().await = windows;
+            }
             if is_rejected {
                 let msg = match (&rate_limit_type, &resets_at_iso) {
                     (Some(kind), Some(reset)) => format!(
@@ -1793,6 +1807,12 @@ async fn terminate_child(child: &mut Child) {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            crate::backends::kill_process_tree(pid);
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -1908,7 +1928,7 @@ mod tests {
             if matches!(tool_name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
                 if let Some(p) = input.get("file_path").and_then(|v| v.as_str()) {
                     let candidate = Path::new(p);
-                    if candidate.is_absolute() && !candidate.starts_with(workspace) {
+                    if candidate.has_root() && !candidate.starts_with(workspace) {
                         return Err(format!(
                             "Path '{}' is outside agent workspace '{}'",
                             p,

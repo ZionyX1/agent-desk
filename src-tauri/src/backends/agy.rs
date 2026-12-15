@@ -55,7 +55,6 @@ const STATUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_LIMIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 // ============================================================================
@@ -152,13 +151,30 @@ fn is_executable_file(path: &Path) -> bool {
 /// `--dangerously-skip-permissions`, so every side-effect tool call routes
 /// through `session/request_permission` + AgentDesk Compliance Path Guard.
 pub fn build_agy_acp_args(request: &TurnRequest) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "acp".to_string(),
         "--stdio".to_string(),
         "--sandbox".to_string(),
         "--add-dir".to_string(),
         request.agent.workspace_path.clone(),
-    ]
+    ];
+    push_linked_worktree_git_dir(&mut args, &request.agent.workspace_path);
+    args
+}
+
+/// When the agent workspace is a linked git worktree (`../mech-wt/T-0xx`), `git commit` inside
+/// it writes objects/refs to the main checkout's `.git` folder. Under `--sandbox` that folder is
+/// outside the workspace, so it is added as an extra directory. Only the shared `.git` folder is
+/// added, never the main checkout's working files.
+fn push_linked_worktree_git_dir(args: &mut Vec<String>, workspace_path: &str) {
+    if let Some(common) =
+        crate::orchestration::linked_worktree_common_dir(Path::new(workspace_path))
+    {
+        if crate::compliance::blocked_credential_reason(&common).is_none() {
+            args.push("--add-dir".to_string());
+            args.push(common.to_string_lossy().to_string());
+        }
+    }
 }
 
 /// Builds arguments for documented headless `stream-json` fallback mode.
@@ -172,6 +188,7 @@ pub fn build_agy_headless_args(request: &TurnRequest, formatted_prompt: &str) ->
         "--add-dir".to_string(),
         request.agent.workspace_path.clone(),
     ];
+    push_linked_worktree_git_dir(&mut args, &request.agent.workspace_path);
 
     if !request.agent.model.trim().is_empty() {
         args.push("--model".to_string());
@@ -222,7 +239,7 @@ pub fn evaluate_agy_approval_policy(
         }
     }
 
-    if agent.autonomous_mode {
+    if agent.autonomous_mode || crate::backends::automated_mode() {
         return ApprovalPolicyOutcome::AutoApprovedAutonomous;
     }
 
@@ -1183,7 +1200,7 @@ async fn run_agy_acp_turn(ctx: &mut AgyTurnContext) -> AcpAttemptOutcome {
     let mut io_error_detail: Option<String> = None;
 
     while !cancelled && !turn_finished {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -1336,7 +1353,7 @@ async fn run_agy_acp_turn(ctx: &mut AgyTurnContext) -> AcpAttemptOutcome {
             let detail = if timed_out {
                 format!(
                     "Antigravity CLI (agy) stopped responding for {}s and was terminated. Try sending your request again.",
-                    STREAM_IDLE_TIMEOUT.as_secs()
+                    crate::backends::stream_idle_timeout().as_secs()
                 )
             } else if !stderr_text.is_empty() {
                 if looks_like_agy_auth_error(&stderr_text, None) {
@@ -1799,7 +1816,7 @@ async fn run_agy_headless_turn(ctx: &mut AgyTurnContext) {
     let mut raw_stdout_fallback = String::new();
 
     while !cancelled && !turn_finished {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = ctx.cancel_rx.changed() => {
                 if *ctx.cancel_rx.borrow() {
@@ -2075,7 +2092,7 @@ async fn run_agy_headless_turn(ctx: &mut AgyTurnContext) {
             let detail = if timed_out {
                 format!(
                     "Antigravity CLI (agy) stopped responding for {}s and was terminated. Try sending your request again.",
-                    STREAM_IDLE_TIMEOUT.as_secs()
+                    crate::backends::stream_idle_timeout().as_secs()
                 )
             } else if !combined_diag.is_empty() {
                 let code_note = exit_code
@@ -2367,6 +2384,12 @@ async fn terminate_child(child: &mut Child) {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            crate::backends::kill_process_tree(pid);
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -2476,7 +2499,7 @@ mod tests {
             }
             if let Some(p) = input.get("file_path").and_then(|v| v.as_str()) {
                 let candidate = Path::new(p);
-                if candidate.is_absolute() && !candidate.starts_with(workspace) {
+                if candidate.has_root() && !candidate.starts_with(workspace) {
                     return Err(format!("Path outside workspace: {}", p));
                 }
             }

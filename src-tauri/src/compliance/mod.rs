@@ -14,6 +14,7 @@ pub mod deps_audit;
 pub mod limits;
 pub mod mention;
 pub mod path_guard;
+pub mod redact;
 pub mod team_plan;
 pub mod workspace_fs;
 
@@ -27,6 +28,7 @@ pub use limits::{
 pub use mention::{
     check_handoff_gate, extract_mentions, format_delta_context, resolve_mentioned_agents,
 };
+pub use redact::{redact_json, redact_secrets};
 pub use path_guard::{
     blocked_credential_reason, check_tool_input_compliance, classify_tool_category,
     extract_tool_paths, is_blocked_credential_path, validate_workspace_dir,
@@ -38,7 +40,7 @@ pub use team_plan::{
     TEAM_PLAN_FENCE_TAG,
 };
 pub use workspace_fs::{
-    copy_attachment_to_workspace, copy_attachments_to_workspace, delete_shared_skill,
+    copy_attachment_to_workspace, copy_attachments_to_workspace, is_shared_rules_repo, delete_shared_skill,
     delete_workspace_skill, list_shared_skills, list_workspace_files, list_workspace_skills,
     read_memory_file, read_workspace_file, read_workspace_skill, resolve_memory_file,
     save_shared_skill, save_workspace_skill, sync_all_shared_skills,
@@ -86,6 +88,12 @@ pub enum ComplianceError {
 
     #[error("Invalid team plan: {reason}")]
     InvalidTeamPlan { reason: String },
+
+    #[error("Agent `{agent_name}` is paused by you. Resume it in Dispatch & Worktrees to let it run again.")]
+    AgentPausedByUser { agent_name: String },
+
+    #[error("Compliance blocked destructive command `{command}`: {reason}. This action needs the human: ask in the task's Questions section instead of running it.")]
+    DestructiveCommand { command: String, reason: String },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

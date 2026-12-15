@@ -85,6 +85,61 @@ pub fn backend_display_name(kind: BackendKind) -> &'static str {
     }
 }
 
+static STREAM_IDLE_TIMEOUT_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(crate::models::DEFAULT_STREAM_IDLE_TIMEOUT_SECS as u64);
+
+/// How long a running CLI turn may stay silent before it is treated as hung (Settings).
+pub fn stream_idle_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        STREAM_IDLE_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Updates the idle watchdog used by every adapter (clamped to 60..=3600 seconds).
+pub fn set_stream_idle_timeout_secs(secs: u32) {
+    STREAM_IDLE_TIMEOUT_SECS.store(
+        u64::from(secs.clamp(60, 3600)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+static AUTOMATED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// App-wide Automated mode (Settings): treats every agent as autonomous in the Approval Gate.
+pub fn automated_mode() -> bool {
+    AUTOMATED_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_automated_mode(on: bool) {
+    AUTOMATED_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Terminates the whole process tree rooted at `pid` on Windows.
+///
+/// `Child::kill` only ends the direct child. On Windows the CLIs are often launched through
+/// wrappers (`claude.cmd`, `agy.cmd`) that start `node` plus MCP server children (for example the
+/// Roblox Studio MCP bridge); killing only the wrapper leaves those running and holding files
+/// in the task worktree. `taskkill /T /F` ends the whole tree. No-op on other platforms, where
+/// the adapters already send SIGTERM before `kill`.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Formats an optional process exit code cleanly for user-facing error messages.
 pub fn format_exit_code(code: Option<i32>) -> String {
     match code {

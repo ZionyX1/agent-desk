@@ -2,7 +2,9 @@ pub mod backends;
 pub mod commands;
 pub mod compliance;
 pub mod db;
+pub mod mcp_server;
 pub mod models;
+pub mod orchestration;
 pub mod state;
 
 use chrono::{DateTime, Utc};
@@ -206,6 +208,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any thread or child process exists: children must never inherit the MCP token.
+    let mcp_config = mcp_server::take_config_from_env();
     let app_state = AppState::new().unwrap_or_else(|err| {
         tracing::error!(
             "Failed to open default AgentDesk database ({err}); falling back to in-memory database"
@@ -230,6 +234,13 @@ pub fn run() {
             let cancel_rx = state.subscribe_scheduler_cancel();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(run_scheduler_loop(handle, state, cancel_rx));
+            match mcp_config {
+                Ok(Some(cfg)) => {
+                    tauri::async_runtime::spawn(mcp_server::serve(app.handle().clone(), cfg));
+                }
+                Ok(None) => {}
+                Err(e) => mcp_server::log_activity(app.handle(), models::ActivityKind::Error, e, None),
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -322,6 +333,18 @@ pub fn run() {
             commands::save_shared_skill,
             commands::delete_shared_skill,
             commands::sync_all_shared_skills,
+            commands::plan_dispatch_wave,
+            commands::list_task_worktrees,
+            commands::create_task_worktree,
+            commands::remove_task_worktree,
+            commands::list_studio_leases,
+            commands::release_studio_slot,
+            commands::list_pull_requests,
+            commands::merge_pull_request,
+            commands::update_pull_request_branch,
+            commands::set_agent_paused,
+            commands::agent_usage_summary,
+            commands::create_daily_summary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AgentDesk");

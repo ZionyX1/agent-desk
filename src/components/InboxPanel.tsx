@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  ClipboardList,
   AlertTriangle,
   ArrowUpRight,
   CalendarClock,
@@ -124,6 +125,8 @@ export const InboxPanel: React.FC = () => {
         return <ShieldAlert className="h-4 w-4 text-rose-400" />;
       case "cap_reached":
         return <AlertTriangle className="h-4 w-4 text-amber-400" />;
+      case "summary":
+        return <ClipboardList className="h-4 w-4 text-emerald-400" />;
       case "schedule":
       default:
         return <CalendarClock className="h-4 w-4 text-indigo-400" />;

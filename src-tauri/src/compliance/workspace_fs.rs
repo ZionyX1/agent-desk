@@ -305,6 +305,14 @@ pub fn copy_attachment_to_workspace(
     let attachments_dir =
         validate_workspace_path(workspace_root, Path::new(ATTACHMENTS_REL_DIR), true)?;
     std::fs::create_dir_all(&attachments_dir)?;
+    // Keep AgentDesk's working files out of the project's git history without editing the
+    // project's own `.gitignore`.
+    if let Some(agentdesk_dir) = attachments_dir.parent() {
+        let ignore = agentdesk_dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "# Created by AgentDesk\n*\n");
+        }
+    }
 
     // 3. Build unique destination inside attachments dir and validate again
     let id = Uuid::new_v4().to_string();
@@ -681,6 +689,14 @@ fn upsert_managed_block(existing: &str, managed_block: &str) -> String {
 /// `<workspace>/AGENTS.md` inside an AgentDesk-managed block delimited by
 /// `<!-- agentdesk:project-rules:start -->` and `<!-- agentdesk:project-rules:end -->`,
 /// preserving all user content outside those markers.
+/// `true` when `workspace` is a mech-agent-kit style repo (or one of its task worktrees), where
+/// `AGENTS.md` / `CLAUDE.md` are shared, git-tracked rules that must only change through a
+/// task + PR, never from AgentDesk's Memory tab or project-rule sync.
+pub fn is_shared_rules_repo(workspace: &Path) -> bool {
+    workspace.join("docs").join("PARALLEL.md").is_file()
+        || (workspace.join("AGENTS.md").is_file() && workspace.join("docs").join("STATUS.md").is_file())
+}
+
 pub fn sync_project_rules_to_workspace(
     workspace_root: &Path,
     project_name: &str,
@@ -1502,5 +1518,21 @@ mod tests {
 
         assert!(delete_shared_skill(ws.path(), "../escape").is_err());
         assert!(delete_shared_skill(ws.path(), ".credentials.json").is_err());
+    }
+
+    #[test]
+    fn shared_rules_repo_detection_and_self_ignoring_attachments() {
+        let ws = tempdir().unwrap();
+        assert!(!is_shared_rules_repo(ws.path()));
+        std::fs::create_dir_all(ws.path().join("docs")).unwrap();
+        std::fs::write(ws.path().join("docs").join("PARALLEL.md"), "# PARALLEL").unwrap();
+        assert!(is_shared_rules_repo(ws.path()));
+
+        let src_dir = tempdir().unwrap();
+        let src = src_dir.path().join("note.txt");
+        std::fs::write(&src, "hi").unwrap();
+        copy_attachment_to_workspace(ws.path(), &src).unwrap();
+        let ignore = ws.path().join(".agentdesk").join(".gitignore");
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "# Created by AgentDesk\n*\n");
     }
 }

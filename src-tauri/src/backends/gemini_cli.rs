@@ -43,7 +43,6 @@ pub const DEFAULT_GEMINI_CLI_MODELS: &[&str] = &[
 const STATUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STDERR_CAP_BYTES: usize = 16 * 1024;
 
 // ============================================================================
@@ -725,7 +724,7 @@ async fn run_gemini_cli_turn(
     let mut saw_rate_limit = false;
 
     while !cancelled && !turn_finished {
-        let idle_sleep = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle_sleep = tokio::time::sleep(crate::backends::stream_idle_timeout());
         tokio::select! {
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
@@ -988,7 +987,7 @@ async fn run_gemini_cli_turn(
         let detail = if timed_out {
             format!(
                 "Gemini CLI stopped responding for {}s and was terminated. Try sending your request again.",
-                STREAM_IDLE_TIMEOUT.as_secs()
+                crate::backends::stream_idle_timeout().as_secs()
             )
         } else if !stderr_text.is_empty() {
             let lower = stderr_text.to_ascii_lowercase();
@@ -1090,6 +1089,12 @@ async fn terminate_child(child: &mut Child) {
             {
                 return;
             }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            crate::backends::kill_process_tree(pid);
         }
     }
     let _ = child.kill().await;

@@ -33,6 +33,8 @@ export const SkillsMcpModal: React.FC = () => {
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [newServerName, setNewServerName] = useState("");
   const [newTransport, setNewTransport] = useState("stdio");
+  // Claude Code only. "user" makes the server visible from every task worktree.
+  const [newScope, setNewScope] = useState<"local" | "user" | "project">("user");
   const [newCommandOrUrl, setNewCommandOrUrl] = useState("");
   const [newArgs, setNewArgs] = useState("");
   const [addingServer, setAddingServer] = useState(false);
@@ -147,6 +149,7 @@ export const SkillsMcpModal: React.FC = () => {
           commandOrUrl: newCommandOrUrl.trim(),
           args: parsedArgs,
           workspacePath: null,
+          scope: mcpBackend === "claude_code" ? newScope : null,
         },
       });
       setNewServerName("");
@@ -494,6 +497,24 @@ export const SkillsMcpModal: React.FC = () => {
                       <option value="sse">sse</option>
                     </select>
                   </div>
+
+                  {mcpBackend === "claude_code" && (
+                    <div>
+                      <label className="mb-1 block text-[11px] text-slate-400">
+                        {t("skillsMcp.scope")}
+                      </label>
+                      <select
+                        value={newScope}
+                        onChange={(e) => setNewScope(e.target.value as "local" | "user" | "project")}
+                        title={t("skillsMcp.scopeHint")}
+                        className="w-full rounded-lg border border-desk-border bg-desk-surface px-2.5 py-1.5 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                      >
+                        <option value="user">user</option>
+                        <option value="local">local</option>
+                        <option value="project">project</option>
+                      </select>
+                    </div>
+                  )}
 
                   <div>
                     <label className="mb-1 block text-[11px] text-slate-400">

@@ -49,6 +49,10 @@ impl Drop for DoneSignalGuard {
     }
 }
 
+/// How long a queued channel delegation waits for a free session slot before it is skipped.
+const CHANNEL_SLOT_WAIT: Duration = Duration::from_secs(30 * 60);
+const CHANNEL_SLOT_POLL: Duration = Duration::from_secs(2);
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
@@ -401,8 +405,7 @@ async fn launch_turn(
 ) -> Result<(), String> {
     // 1. Enforce concurrency cap + rate-limit pause before spawning any child process.
     let permit = state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
         .map_err(|e| {
             format_compliance_error_for_agent(&agent.name, e, &state, &agent.id, agent.backend)
         })?;
@@ -457,6 +460,14 @@ async fn launch_turn_with_permit(
 
     // 4. Determine resume/fork flags and spawn child turn on backend adapter.
     let fork_session = should_fork_session(&state, &thread).await;
+    let user_prompt = if thread.cli_session_id.is_none() {
+        match state.db.list_messages_by_thread(&thread.id) {
+            Ok(history) => with_backend_switch_context(&history, &agent, &user_prompt),
+            Err(_) => user_prompt,
+        }
+    } else {
+        user_prompt
+    };
     let request = TurnRequest {
         thread_id: thread.id.clone(),
         agent: agent.clone(),
@@ -901,6 +912,7 @@ async fn pump_turn_events(
                             "messageId": saved.id,
                             "isError": saved.is_error,
                             "toolCalls": saved.tool_calls.len(),
+                            "durationMs": usage.as_ref().and_then(|u| u.duration_ms),
                         })),
                         input_tokens: usage.as_ref().map(|u| u.input_tokens),
                         output_tokens: usage.as_ref().map(|u| u.output_tokens),
@@ -1226,8 +1238,9 @@ async fn run_channel_orchestration(
 
         // 1. Agent-to-agent handoff gate (manual approval or max_delegation_depth guard).
         if let Some((from_id, from_name)) = &item.from_agent {
+            // Automated mode skips the manual-approval toggle; the depth guard still applies.
             if let Some(reason) = compliance::check_handoff_gate(
-                channel.require_handoff_approval,
+                channel.require_handoff_approval && !settings.automated_mode,
                 item.hop_depth,
                 settings.max_delegation_depth,
             ) {
@@ -1331,12 +1344,44 @@ async fn run_channel_orchestration(
             &members,
         );
 
-        // 3. Enforce concurrency cap and rate-limit pauses (zero auto-retry!).
-        let permit = match state.limiter.try_acquire_session(
-            &item.target_agent.id,
-            Some(item.target_agent.backend),
-            &thread.id,
-        ) {
+        // 3. Enforce pause, concurrency cap and rate-limit pauses (zero auto-retry on limits!).
+        //    A full concurrency cap is not a provider limit: the delegation waits in line for a
+        //    free session slot (bounded, cancellable) instead of being dropped.
+        let mut acquired = state.acquire_session(&item.target_agent, &thread.id);
+        if matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. })) {
+            emit_and_persist_channel_system_error(
+                &app,
+                &state,
+                &thread.id,
+                &item.target_agent.id,
+                Some(&item.target_agent.name),
+                Some(item.target_agent.backend),
+                ActivityKind::System,
+                &format!(
+                    "@{} is queued: all session slots are busy. It starts when one frees up (up to {} minutes).",
+                    item.target_agent.name,
+                    CHANNEL_SLOT_WAIT.as_secs() / 60
+                ),
+                Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth, "queued": true })),
+            );
+            let deadline = tokio::time::Instant::now() + CHANNEL_SLOT_WAIT;
+            while matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. }))
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(CHANNEL_SLOT_POLL) => {}
+                    _ = cancel_rx.changed() => {}
+                }
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                acquired = state.acquire_session(&item.target_agent, &thread.id);
+            }
+            if *cancel_rx.borrow() {
+                break;
+            }
+        }
+        let permit = match acquired {
             Ok(permit) => permit,
             Err(err) => {
                 let is_rate_limit = matches!(err, ComplianceError::AgentRateLimited { .. });
@@ -1491,7 +1536,9 @@ async fn run_channel_orchestration(
                         ) {
                             match plan_result {
                                 Ok(validated) => {
-                                    if !project.require_team_plan_approval {
+                                    if !project.require_team_plan_approval
+                                        || settings.automated_mode
+                                    {
                                         match apply_team_plan_agents(&state, &project, &validated)
                                             .await
                                         {
@@ -1770,11 +1817,101 @@ fn create_agent_core(state: &AppState, input: CreateAgentInput) -> Result<Agent,
     state.db.create_agent(input).map_err(|e| e.to_string())
 }
 
-fn update_agent_core(state: &AppState, input: UpdateAgentInput) -> Result<Agent, String> {
+fn update_agent_core(state: &AppState, mut input: UpdateAgentInput) -> Result<Agent, String> {
     if let Some(ws) = input.workspace_path.as_deref() {
         validate_existing_agent_workspace(ws)?;
     }
-    state.db.update_agent(input).map_err(|e| e.to_string())
+    let existing = state.db.get_agent(&input.id).map_err(|e| e.to_string())?;
+    let switching = input.backend.is_some_and(|b| b != existing.backend);
+    if switching {
+        let threads = state
+            .db
+            .list_threads(Some(&existing.id))
+            .map_err(|e| e.to_string())?;
+        if threads.iter().any(|t| t.is_running) {
+            return Err(format!(
+                "`{}` is running a turn. Stop it before switching backend.",
+                existing.name
+            ));
+        }
+        // A model id from the old CLI is meaningless on the new one: fall back to its default.
+        if input.model.is_none() {
+            input.model = Some(String::new());
+        }
+    }
+    let updated = state.db.update_agent(input).map_err(|e| e.to_string())?;
+    if switching {
+        state
+            .db
+            .clear_agent_cli_sessions(&updated.id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(updated)
+}
+
+const CARRY_MAX_MESSAGES: usize = 20;
+const CARRY_MAX_CHARS_PER_MESSAGE: usize = 1_500;
+const CARRY_MAX_TOTAL_CHARS: usize = 12_000;
+
+/// After an agent moves to another backend its old CLI session is gone. When the thread has no
+/// session yet and holds replies from a different backend, prefix the prompt with the recent
+/// conversation (oldest first, capped) so the new backend can continue the work.
+fn with_backend_switch_context(history: &[Message], agent: &Agent, prompt: &str) -> String {
+    let previous_backend = history.iter().rev().find_map(|m| match (m.role, m.backend) {
+        (MessageRole::Assistant, Some(b)) if b != agent.backend => Some(b),
+        _ => None,
+    });
+    let Some(previous_backend) = previous_backend else {
+        return prompt.to_string();
+    };
+
+    let mut msgs: Vec<&Message> = history
+        .iter()
+        .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+        .filter(|m| !m.is_error && !m.content.trim().is_empty())
+        .collect();
+    // The current prompt is already stored as the last user message.
+    if msgs
+        .last()
+        .is_some_and(|m| m.role == MessageRole::User && m.content.trim() == prompt.trim())
+    {
+        msgs.pop();
+    }
+    if msgs.is_empty() {
+        return prompt.to_string();
+    }
+    let start = msgs.len().saturating_sub(CARRY_MAX_MESSAGES);
+    let mut lines: Vec<String> = msgs[start..]
+        .iter()
+        .map(|m| {
+            let who = match m.role {
+                MessageRole::User => "User".to_string(),
+                _ => format!(
+                    "Assistant ({})",
+                    m.backend
+                        .map(crate::backends::backend_display_name)
+                        .unwrap_or("unknown backend")
+                ),
+            };
+            format!("{who}: {}", truncate_str(m.content.trim(), CARRY_MAX_CHARS_PER_MESSAGE))
+        })
+        .collect();
+    // Keep the newest messages when the whole block is too long.
+    while lines.len() > 1
+        && lines.iter().map(|l| l.chars().count() + 2).sum::<usize>() > CARRY_MAX_TOTAL_CHARS
+    {
+        lines.remove(0);
+    }
+
+    format!(
+        "[AgentDesk] This conversation was running on {from}; it now continues on {to}. \
+The previous session is not available here, so these are the most recent messages (oldest first). \
+Use them as context; the files in the workspace are unchanged.\n\
+--- Previous conversation ---\n{body}\n--- End of previous conversation ---\n\n{prompt}",
+        from = crate::backends::backend_display_name(previous_backend),
+        to = crate::backends::backend_display_name(agent.backend),
+        body = lines.join("\n\n"),
+    )
 }
 
 #[tauri::command]
@@ -1797,10 +1934,38 @@ pub async fn create_agent(
 
 #[tauri::command]
 pub async fn update_agent(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: UpdateAgentInput,
 ) -> Result<Agent, String> {
-    update_agent_core(state.inner(), input)
+    let before = state.db.get_agent(&input.id).ok().map(|a| a.backend);
+    let updated = update_agent_core(state.inner(), input)?;
+    if let Some(from) = before.filter(|b| *b != updated.backend) {
+        record_activity(
+            &app,
+            state.inner(),
+            ActivityLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now_iso(),
+                kind: ActivityKind::System,
+                agent_id: Some(updated.id.clone()),
+                agent_name: Some(updated.name.clone()),
+                thread_id: None,
+                backend: Some(updated.backend),
+                summary: format!(
+                    "Switched `{}` from {} to {}. Old CLI sessions cleared; the next message in each thread carries the recent conversation.",
+                    updated.name,
+                    crate::backends::backend_display_name(from),
+                    crate::backends::backend_display_name(updated.backend)
+                ),
+                detail: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+            },
+        );
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -2245,8 +2410,7 @@ pub async fn retry_last_turn(
         return Err(format_agent_rate_limit_error(&agent.name, &pause));
     }
     let permit = state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
         .map_err(|err| {
             format_compliance_error_for_agent(
                 &agent.name,
@@ -2814,6 +2978,9 @@ pub async fn write_agent_memory(
     content: String,
 ) -> Result<MemoryFileContent, String> {
     let agent = state.db.get_agent(&agent_id).map_err(|e| e.to_string())?;
+    if compliance::is_shared_rules_repo(Path::new(&agent.workspace_path)) {
+        return Err("This workspace is a shared-rules repo (mech-agent-kit): AGENTS.md / CLAUDE.md are git-tracked project rules. Change them through a task and PR, not the Memory tab.".to_string());
+    }
     compliance::write_memory_file(
         &agent.id,
         Path::new(&agent.workspace_path),
@@ -3145,8 +3312,7 @@ pub(crate) async fn execute_schedule_run(
 
     // 3. Enforce concurrency cap (+ rate-limit double-check) via SessionPermit.
     let permit = match state
-        .limiter
-        .try_acquire_session(&agent.id, Some(agent.backend), &thread.id)
+        .acquire_session(&agent, &thread.id)
     {
         Ok(permit) => permit,
         Err(err) => {
@@ -3824,6 +3990,9 @@ async fn create_project_core(
     let ws_path = ensure_project_workspace_dir(&input.workspace_path)?;
 
     // Sync shared project rules into BOTH `<workspace>/CLAUDE.md` and `<workspace>/AGENTS.md`.
+    if compliance::is_shared_rules_repo(&ws_path) {
+        return Err("This folder is a shared-rules repo (mech-agent-kit). AgentDesk Projects would write into its git-tracked AGENTS.md / CLAUDE.md; use Dispatch & Worktrees for this repo instead.".to_string());
+    }
     compliance::sync_project_rules_to_workspace(&ws_path, &input.name, &input.shared_rules)
         .map_err(|e| e.to_string())?;
 
@@ -3929,6 +4098,11 @@ async fn update_project_core(
         next_lead_backend,
         settings.api_key_adapter_enabled,
     )?;
+
+    // The workspace cannot change on update, so check the existing one before writing.
+    if compliance::is_shared_rules_repo(Path::new(existing.workspace_path.trim())) {
+        return Err("This folder is a shared-rules repo (mech-agent-kit). AgentDesk Projects would write into its git-tracked AGENTS.md / CLAUDE.md; use Dispatch & Worktrees for this repo instead.".to_string());
+    }
 
     let updated = state.db.update_project(input).map_err(|e| e.to_string())?;
 
@@ -4640,6 +4814,465 @@ pub async fn sync_all_shared_skills(
     let _ = state;
     validate_agent_workspace(&workspace_path)?;
     compliance::sync_all_shared_skills(Path::new(workspace_path.trim())).map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Orchestration: dispatch-wave planning + per-task git worktrees (mech-agent-kit PARALLEL.md)
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTaskWorktreeInput {
+    pub repo_path: String,
+    pub task_id: String,
+    /// Optional agent whose backend/model/role prompt/tools are copied into a new agent that
+    /// works only inside the new worktree. `T-XXX` in its role prompt becomes the task id.
+    pub template_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedTaskWorktree {
+    pub worktree: crate::orchestration::WorktreeInfo,
+    pub agent: Option<Agent>,
+    pub studio_slot: Option<String>,
+    pub rojo_port: Option<u16>,
+}
+
+fn validated_repo_path(repo_path: &str) -> Result<PathBuf, String> {
+    validate_existing_agent_workspace(repo_path)?;
+    let repo = PathBuf::from(repo_path.trim());
+    if !repo.join("docs").join("STATUS.md").is_file() {
+        return Err(format!(
+            "`{}` does not look like the game repo (docs/STATUS.md not found). Pick the main checkout, not a worktree.",
+            repo.display()
+        ));
+    }
+    if crate::orchestration::linked_worktree_common_dir(&repo).is_some() {
+        return Err("Pick the main checkout of the game repo, not a task worktree.".to_string());
+    }
+    Ok(repo)
+}
+
+async fn plan_dispatch_wave_core(repo: &Path) -> Result<crate::orchestration::WavePlan, String> {
+    let (tasks, board) = crate::orchestration::load_repo_tasks(repo)?;
+    let worktrees = crate::orchestration::worktree::list_worktrees(repo)
+        .await
+        .unwrap_or_default();
+    let mut wt_ids: HashSet<String> = HashSet::new();
+    let mut leases: HashMap<String, String> = HashMap::new();
+    for w in worktrees.iter().filter(|w| !w.is_main) {
+        if let Some(id) = &w.task_id {
+            wt_ids.insert(id.clone());
+            if let Some(lease) = crate::orchestration::worktree::read_studio_lease(Path::new(&w.path)) {
+                leases.insert(lease.slot, id.clone());
+            }
+        }
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    Ok(crate::orchestration::plan_wave(&tasks, &board, &wt_ids, &leases, &date))
+}
+
+fn task_lanes(repo: &Path) -> HashMap<String, String> {
+    crate::orchestration::load_repo_tasks(repo)
+        .map(|(tasks, _)| tasks.into_iter().map(|t| (t.id, t.lane)).collect())
+        .unwrap_or_default()
+}
+
+/// Verdicts from `request_review` threads of PR `number` at its current head commit.
+fn review_records_for(
+    state: &AppState,
+    number: u64,
+    head_sha: &str,
+) -> Vec<crate::orchestration::review_guard::ReviewRecord> {
+    use crate::orchestration::review_guard as rg;
+    let Ok(threads) = state.db.list_threads(None) else {
+        return Vec::new();
+    };
+    threads
+        .into_iter()
+        .filter(|t| rg::is_review_thread_for(&t.title, number, head_sha))
+        .filter_map(|t| {
+            let reviewer = state.db.get_agent(t.agent_id.as_deref()?).ok()?;
+            let msgs = state.db.list_messages_by_thread(&t.id).ok()?;
+            let (verdict, at) = msgs
+                .iter()
+                .rev()
+                .filter(|m| m.role == MessageRole::Assistant && !m.is_error)
+                .find_map(|m| rg::parse_verdict(&m.content).map(|v| (v, m.created_at.clone())))?;
+            let reviewer_branch = rg::checkout_branch(Path::new(&reviewer.workspace_path));
+            Some(rg::ReviewRecord { reviewer, reviewer_branch, verdict, at })
+        })
+        .collect()
+}
+
+/// Lane K (contracts, written by Claude) PRs merge only after an independent approved review of
+/// the current head. Adds a blocker or the approval note to `pr`.
+fn apply_lane_k_review_gate(
+    state: &AppState,
+    lanes: &HashMap<String, String>,
+    pr: &mut crate::orchestration::github::PullRequestInfo,
+) {
+    use crate::orchestration::review_guard as rg;
+    let is_lane_k = pr
+        .task_id
+        .as_ref()
+        .and_then(|t| lanes.get(t))
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case("K"));
+    if !is_lane_k {
+        return;
+    }
+    let records = review_records_for(state, pr.number, &pr.head_sha);
+    match rg::independent_approval(&records, pr.task_id.as_deref(), &pr.branch) {
+        Ok(r) => {
+            pr.independent_review = Some(format!(
+                "{} approved @{}",
+                r.reviewer.name,
+                rg::short_sha(&pr.head_sha)
+            ));
+        }
+        Err(e) => {
+            pr.blockers.push(format!("lane K: {e}"));
+            pr.ready_to_merge = false;
+        }
+    }
+}
+
+fn task_review_tiers(repo: &Path) -> HashMap<String, String> {
+    crate::orchestration::load_repo_tasks(repo)
+        .map(|(tasks, _)| tasks.into_iter().map(|t| (t.id, t.review_tier)).collect())
+        .unwrap_or_default()
+}
+
+/// Read-only: proposes the next wave from `docs/STATUS.md` + `docs/tasks/` (PARALLEL.md §3).
+/// Never writes STATUS.md; the human approves the wave by creating the worktrees.
+#[tauri::command]
+pub async fn plan_dispatch_wave(
+    repo_path: String,
+) -> Result<crate::orchestration::WavePlan, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    plan_dispatch_wave_core(&repo).await
+}
+
+#[tauri::command]
+pub async fn list_task_worktrees(
+    repo_path: String,
+) -> Result<Vec<crate::orchestration::WorktreeInfo>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    crate::orchestration::worktree::list_worktrees(&repo).await
+}
+
+/// Human "go" for one task of the planned wave: re-checks the dispatch rules, creates
+/// `../mech-wt/<task>` on the task branch, and optionally a worktree-scoped implementer agent.
+#[tauri::command]
+pub async fn create_task_worktree(
+    state: State<'_, AppState>,
+    input: CreateTaskWorktreeInput,
+) -> Result<CreatedTaskWorktree, String> {
+    let repo = validated_repo_path(&input.repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&input.task_id)?;
+
+    // Re-plan right now so a stale UI can never launch a conflicting task.
+    let plan = plan_dispatch_wave_core(&repo).await?;
+    let entry = match plan.entries.iter().find(|e| e.task_id == task_id) {
+        Some(e) => e.clone(),
+        None => {
+            let why = plan
+                .held_back
+                .iter()
+                .find(|h| h.task_id == task_id)
+                .map(|h| h.reason.clone())
+                .unwrap_or_else(|| "it is not `ready` in docs/STATUS.md".to_string());
+            return Err(format!("{task_id} cannot start now: {why}"));
+        }
+    };
+    if entry.owner == crate::orchestration::TaskOwner::Claude {
+        return Err(format!(
+            "{task_id} is a Claude (lane K) task; run it in your Claude Code session, not as an agy implementer."
+        ));
+    }
+
+    let worktree = crate::orchestration::worktree::create_task_worktree(
+        &repo,
+        &task_id,
+        &entry.branch,
+        crate::orchestration::worktree::DEFAULT_BASE_BRANCH,
+    )
+    .await?;
+
+    if let (Some(slot), Some(port)) = (&entry.studio_slot, entry.rojo_port) {
+        crate::orchestration::worktree::write_studio_lease(
+            Path::new(&worktree.path),
+            &crate::orchestration::worktree::StudioLease {
+                slot: slot.clone(),
+                rojo_port: port,
+                since: now_iso(),
+            },
+        )?;
+    }
+
+    let mut agent = None;
+    if let Some(template_id) = input.template_agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let template = state.db.get_agent(template_id).map_err(|e| e.to_string())?;
+        let wt_path = worktree.path.clone();
+        let mut role_prompt = template
+            .role_prompt
+            .replace("../mech-wt/T-XXX", &wt_path)
+            .replace("T-XXX", &task_id);
+        role_prompt.push_str(&format!(
+            "\n\n[AgentDesk] Task {task_id} · branch `{}` · worktree `{wt_path}`.",
+            entry.branch
+        ));
+        if let (Some(slot), Some(port)) = (&entry.studio_slot, entry.rojo_port) {
+            role_prompt.push_str(&format!(
+                " Studio slot {slot}: use `rojo serve --port {port}` and select ONLY your own Studio window before every MCP session."
+            ));
+        }
+        let created = state
+            .db
+            .create_agent(CreateAgentInput {
+                name: format!("{} · {task_id}", template.name.trim()),
+                avatar: template.avatar.clone(),
+                role_prompt,
+                backend: template.backend,
+                model: template.model.clone(),
+                workspace_path: wt_path,
+                tool_config: template.tool_config.clone(),
+                auto_approve_readonly: template.auto_approve_readonly,
+                autonomous_mode: template.autonomous_mode,
+            })
+            .map_err(|e| e.to_string())?;
+        agent = Some(created);
+    }
+
+    Ok(CreatedTaskWorktree {
+        worktree,
+        agent,
+        studio_slot: entry.studio_slot,
+        rojo_port: entry.rojo_port,
+    })
+}
+
+/// Removes `../mech-wt/<task>` WITHOUT `--force` (git refuses if work is uncommitted).
+/// Refuses while an agent working in that worktree is still running.
+#[tauri::command]
+pub async fn remove_task_worktree(
+    state: State<'_, AppState>,
+    repo_path: String,
+    task_id: String,
+) -> Result<(), String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&task_id)?;
+    let wt = crate::orchestration::worktree::worktree_path_for(&repo, &task_id);
+    let wt_canon = std::fs::canonicalize(&wt).ok();
+    if let (Some(wt_canon), Ok(agents)) = (wt_canon, state.db.list_agents()) {
+        for a in agents {
+            let same = std::fs::canonicalize(&a.workspace_path)
+                .map(|p| p == wt_canon)
+                .unwrap_or(false);
+            if same && !matches!(a.status, AgentStatus::Idle | AgentStatus::Error) {
+                return Err(format!(
+                    "Agent `{}` is still active in this worktree; stop it first.",
+                    a.name
+                ));
+            }
+        }
+    }
+    crate::orchestration::worktree::remove_task_worktree(&repo, &task_id).await
+}
+
+/// Studio slots currently leased by task worktrees (slot -> task id, port).
+#[tauri::command]
+pub async fn list_studio_leases(
+    repo_path: String,
+) -> Result<Vec<(String, crate::orchestration::worktree::StudioLease)>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let worktrees = crate::orchestration::worktree::list_worktrees(&repo).await?;
+    Ok(worktrees
+        .iter()
+        .filter(|w| !w.is_main)
+        .filter_map(|w| {
+            let id = w.task_id.clone()?;
+            crate::orchestration::worktree::read_studio_lease(Path::new(&w.path)).map(|l| (id, l))
+        })
+        .collect())
+}
+
+/// Frees a task's Studio slot while keeping its worktree (removing the worktree also frees it).
+#[tauri::command]
+pub async fn release_studio_slot(repo_path: String, task_id: String) -> Result<bool, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let task_id = crate::orchestration::worktree::validate_task_id(&task_id)?;
+    let wt = crate::orchestration::worktree::worktree_path_for(&repo, &task_id);
+    crate::orchestration::worktree::clear_studio_lease(&wt)
+}
+
+#[tauri::command]
+pub async fn list_pull_requests(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<Vec<crate::orchestration::github::PullRequestInfo>, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let tiers = task_review_tiers(&repo);
+    let lanes = task_lanes(&repo);
+    let mut prs = crate::orchestration::github::list_pull_requests(&repo, &tiers).await?;
+    for pr in &mut prs {
+        apply_lane_k_review_gate(state.inner(), &lanes, pr);
+    }
+    Ok(prs)
+}
+
+/// Human merge button: one PR at a time, CI green and conflict-free, and an explicit
+/// confirmation for claude-required PRs. Logged in the Activity Log.
+#[tauri::command]
+pub async fn merge_pull_request(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_path: String,
+    number: u64,
+    human_confirmed: bool,
+) -> Result<crate::orchestration::github::PullRequestInfo, String> {
+    let repo = validated_repo_path(&repo_path)?;
+    let tiers = task_review_tiers(&repo);
+    // Re-check now: lane K needs an independent approved review of this exact head commit.
+    let mut current = crate::orchestration::github::view_pull_request(&repo, number, &tiers).await?;
+    apply_lane_k_review_gate(state.inner(), &task_lanes(&repo), &mut current);
+    if let Some(b) = current.blockers.iter().find(|b| b.starts_with("lane K:")) {
+        return Err(format!("PR #{number} cannot be merged: {b}"));
+    }
+    let pr = crate::orchestration::github::merge_pull_request(
+        &repo,
+        number,
+        human_confirmed,
+        &tiers,
+        Some(&current.head_sha),
+    )
+    .await?;
+    record_activity(
+        &app,
+        &state,
+        ActivityLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now_iso(),
+            kind: ActivityKind::System,
+            agent_id: None,
+            agent_name: None,
+            thread_id: None,
+            backend: None,
+            summary: format!("Merged PR #{} ({})", pr.number, pr.title),
+            detail: Some(json!({ "pr": pr.number, "branch": pr.branch, "taskId": pr.task_id, "humanConfirmed": human_confirmed })),
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+        },
+    );
+    Ok(pr)
+}
+
+#[tauri::command]
+pub async fn update_pull_request_branch(repo_path: String, number: u64) -> Result<(), String> {
+    let repo = validated_repo_path(&repo_path)?;
+    crate::orchestration::github::update_pull_request_branch(&repo, number).await
+}
+
+/// Pause (no new turns until resumed; a running turn finishes) or resume one agent.
+#[tauri::command]
+pub async fn set_agent_paused(
+    state: State<'_, AppState>,
+    agent_id: String,
+    paused: bool,
+) -> Result<bool, String> {
+    state.db.get_agent(&agent_id).map_err(|e| e.to_string())?;
+    Ok(state.set_agent_paused(&agent_id, paused))
+}
+
+fn local_midnight_utc_rfc3339() -> String {
+    let now = chrono::Local::now();
+    let midnight = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+        .unwrap_or(now);
+    midnight.with_timezone(&Utc).to_rfc3339()
+}
+
+fn agent_usage_today(state: &AppState) -> Result<Vec<crate::orchestration::summary::AgentUsageRow>, String> {
+    let mut rows = state
+        .db
+        .agent_usage_since(&local_midnight_utc_rfc3339())
+        .map_err(|e| e.to_string())?;
+    let seen: HashSet<String> = rows.iter().map(|r| r.agent_id.clone()).collect();
+    // Include idle agents too, so every agent can be paused from the same list.
+    if let Ok(agents) = state.db.list_agents() {
+        for a in agents.into_iter().filter(|a| !seen.contains(&a.id)) {
+            rows.push(crate::orchestration::summary::AgentUsageRow {
+                agent_id: a.id.clone(),
+                agent_name: a.name.clone(),
+                backend: Some(a.backend.as_str().to_string()),
+                status: serde_json::to_value(a.status).ok().and_then(|v| v.as_str().map(String::from)),
+                ..Default::default()
+            });
+        }
+    }
+    for r in &mut rows {
+        r.paused = state.is_agent_paused(&r.agent_id);
+    }
+    Ok(rows)
+}
+
+/// Today's per-agent turns, busy time, tokens, cost, errors and paused state.
+#[tauri::command]
+pub async fn agent_usage_summary(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::orchestration::summary::AgentUsageRow>, String> {
+    agent_usage_today(&state)
+}
+
+/// Builds today's summary in Thai (agents, tasks, PRs) and puts it in the Inbox.
+#[tauri::command]
+pub async fn create_daily_summary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_path: Option<String>,
+) -> Result<InboxItem, String> {
+    let usage = agent_usage_today(&state)?;
+    let mut notes = Vec::new();
+    let mut plan = None;
+    let mut prs = None;
+    if let Some(rp) = repo_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        match validated_repo_path(rp) {
+            Ok(repo) => {
+                match plan_dispatch_wave_core(&repo).await {
+                    Ok(p) => plan = Some(p),
+                    Err(e) => notes.push(format!("อ่าน STATUS.md ไม่ได้: {e}")),
+                }
+                match crate::orchestration::github::list_pull_requests(&repo, &task_review_tiers(&repo)).await {
+                    Ok(list) => prs = Some(list),
+                    Err(e) => notes.push(format!("อ่าน PR จาก GitHub ไม่ได้: {e}")),
+                }
+            }
+            Err(e) => notes.push(e),
+        }
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let body = crate::orchestration::summary::format_daily_summary_th(
+        &date,
+        &usage,
+        plan.as_ref(),
+        prs.as_deref(),
+        &notes,
+    );
+    let item = InboxItem {
+        id: Uuid::new_v4().to_string(),
+        kind: "summary".to_string(),
+        title: format!("สรุปประจำวัน {date}"),
+        body,
+        agent_id: None,
+        thread_id: None,
+        read: false,
+        created_at: now_iso(),
+    };
+    Ok(insert_and_emit_inbox(&app, &state, item))
 }
 
 #[cfg(test)]
@@ -5936,5 +6569,81 @@ Here is the team plan:
         assert!(deleted_none.is_empty());
         assert!(state.db.get_agent(&shared_other_channel.id).is_ok());
         assert!(state.db.get_agent(&project_lead).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod backend_switch_tests {
+    use super::*;
+
+    fn msg(role: MessageRole, content: &str, backend: Option<BackendKind>) -> Message {
+        Message {
+            id: Uuid::new_v4().to_string(),
+            thread_id: "t".into(),
+            role,
+            content: content.into(),
+            thinking: None,
+            agent_id: None,
+            agent_name: None,
+            backend,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            is_error: false,
+            created_at: now_iso(),
+        }
+    }
+
+    fn agent_on(backend: BackendKind) -> Agent {
+        let mut a: Agent = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "dev", "avatar": "", "rolePrompt": "", "backend": "agy", "model": "",
+            "workspacePath": "D:/w", "memoryFilePath": "D:/w/AGENTS.md",
+            "toolConfig": {"allowFilesRead": true, "allowFilesWrite": true, "allowShell": false,
+                           "allowWeb": false, "allowMcp": false},
+            "autoApproveReadonly": true, "autonomousMode": false, "status": "idle",
+            "rateLimitResetAt": null, "createdAt": "x", "updatedAt": "x"
+        }))
+        .unwrap();
+        a.backend = backend;
+        a
+    }
+
+    #[test]
+    fn carries_recent_conversation_after_a_backend_switch() {
+        let history = vec![
+            msg(MessageRole::User, "build the hangar", None),
+            msg(MessageRole::Assistant, "done: hangar.luau", Some(BackendKind::ClaudeCode)),
+            msg(MessageRole::User, "now add doors", None),
+        ];
+        let out = with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "now add doors");
+        assert!(out.starts_with("[AgentDesk] This conversation was running on Claude Code"));
+        assert!(out.contains("User: build the hangar"));
+        assert!(out.contains("Assistant (Claude Code): done: hangar.luau"));
+        assert!(out.ends_with("\n\nnow add doors"));
+        assert_eq!(out.matches("now add doors").count(), 1, "current prompt is not repeated in the history");
+    }
+
+    #[test]
+    fn leaves_prompt_alone_when_backend_did_not_change() {
+        let history = vec![
+            msg(MessageRole::User, "hi", None),
+            msg(MessageRole::Assistant, "hello", Some(BackendKind::Agy)),
+            msg(MessageRole::User, "next", None),
+        ];
+        assert_eq!(with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "next"), "next");
+        assert_eq!(with_backend_switch_context(&[], &agent_on(BackendKind::Agy), "first"), "first");
+    }
+
+    #[test]
+    fn caps_the_carried_history_and_keeps_the_newest() {
+        let mut history = Vec::new();
+        for i in 0..60 {
+            history.push(msg(MessageRole::User, &format!("q{i} {}", "x".repeat(2_000)), None));
+            history.push(msg(MessageRole::Assistant, &format!("a{i}"), Some(BackendKind::ClaudeCode)));
+        }
+        let out = with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "go");
+        assert!(out.chars().count() < CARRY_MAX_TOTAL_CHARS + 1_000);
+        assert!(out.contains("a59"));
+        assert!(!out.contains("a10"));
     }
 }

@@ -782,7 +782,223 @@ fn tokenize_shell_command(cmd: &str) -> Vec<String> {
     tokens
 }
 
+/// Maximum nesting depth for `bash -c "..."` / `powershell -Command "..."` re-inspection.
+const MAX_NESTED_SHELL_DEPTH: usize = 3;
+
+/// Returns `true` for a cmd.exe-style switch such as `/s`, `/q`, `/f`, `/?` (not a path).
+fn is_cmd_switch(arg: &str) -> bool {
+    let rest = match arg.strip_prefix('/') {
+        Some(r) => r,
+        None => return false,
+    };
+    !rest.is_empty()
+        && rest.len() <= 3
+        && rest.chars().all(|c| c.is_ascii_alphabetic() || c == '?' || c == ':')
+}
+
+fn destructive(command: &str, reason: &str) -> ComplianceError {
+    ComplianceError::DestructiveCommand {
+        command: command.chars().take(200).collect(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Protected branch names that agents may never push to directly.
+const PROTECTED_BRANCHES: &[&str] = &["main", "master"];
+
+fn refspec_targets_protected_branch(refspec: &str) -> bool {
+    let dest = refspec.rsplit(':').next().unwrap_or(refspec);
+    let dest = dest.trim_start_matches('+');
+    let dest = dest.strip_prefix("refs/heads/").unwrap_or(dest);
+    PROTECTED_BRANCHES.contains(&dest)
+}
+
+/// Blocks destructive git / GitHub / Roblox-publishing commands for every agent, including
+/// agents in autonomous mode (mech-agent-kit AGENTS.md §10–§11: no force-push, no
+/// `git reset --hard`, no history rewriting, no publishing without the human).
+///
+/// This is a best-effort command-line check. It cannot see what a script file does when it
+/// runs, so GitHub branch protection on `main` must stay enabled as the server-side guard.
+fn check_destructive_segment(
+    full_command: &str,
+    cmd_name: &str,
+    args: &[&str],
+) -> Result<(), ComplianceError> {
+    let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let has = |flag: &str| lower_args.iter().any(|a| a == flag);
+    let has_prefix = |p: &str| lower_args.iter().any(|a| a.starts_with(p));
+
+    match cmd_name {
+        "git" | "git.exe" => {
+            // Skip global options to find the subcommand (`git -C dir -c k=v push ...`).
+            let mut i = 0;
+            while i < lower_args.len() {
+                let a = lower_args[i].as_str();
+                if a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace" {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            // `-C` is case-sensitive in git; `lower_args` lowered it to `-c`, which the
+            // branch above already treats the same way (both take one value).
+            let Some(sub) = lower_args.get(i).map(String::as_str) else {
+                return Ok(());
+            };
+            let rest: Vec<&str> = lower_args[i + 1..].iter().map(String::as_str).collect();
+            let orig_rest: &[&str] = &args[(i + 1).min(args.len())..];
+            let rest_has = |f: &str| rest.iter().any(|a| *a == f);
+            let short_flag_has = |c: char| {
+                rest.iter().any(|a| {
+                    a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|x| x == c)
+                })
+            };
+            match sub {
+                "push" => {
+                    if rest.iter().any(|a| {
+                        a.starts_with("--force")
+                            || *a == "--mirror"
+                            || *a == "--delete"
+                            || *a == "--prune"
+                    }) || short_flag_has('f')
+                        || short_flag_has('d')
+                    {
+                        return Err(destructive(
+                            full_command,
+                            "force-push / remote branch deletion is not allowed for agents",
+                        ));
+                    }
+                    let positional: Vec<&&str> =
+                        rest.iter().filter(|a| !a.starts_with('-')).collect();
+                    // `git push origin +branch` or `git push origin :branch` (delete)
+                    if positional
+                        .iter()
+                        .skip(1)
+                        .any(|r| r.starts_with('+') || r.starts_with(':'))
+                    {
+                        return Err(destructive(
+                            full_command,
+                            "forced or deleting refspec is not allowed for agents",
+                        ));
+                    }
+                    if positional.iter().skip(1).any(|r| refspec_targets_protected_branch(r)) {
+                        return Err(destructive(
+                            full_command,
+                            "direct push to main is not allowed; open a PR and let the merge queue merge it",
+                        ));
+                    }
+                }
+                "reset" if rest_has("--hard") || rest_has("--merge") || rest_has("--keep") => {
+                    return Err(destructive(full_command, "`git reset --hard` discards work"));
+                }
+                "clean" if rest_has("--force") || short_flag_has('f') => {
+                    return Err(destructive(full_command, "`git clean -f` deletes untracked files"));
+                }
+                "branch"
+                    if (rest_has("-d") || rest_has("--delete"))
+                        && (rest_has("--force") || rest_has("-f"))
+                        || orig_rest
+                            .iter()
+                            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('D')) =>
+                {
+                    return Err(destructive(full_command, "force-deleting a branch is not allowed"));
+                }
+                "checkout" | "switch" if rest_has("--force") || rest_has("-f") || rest_has("--discard-changes") => {
+                    return Err(destructive(full_command, "forced checkout discards uncommitted work"));
+                }
+                "worktree" if rest.first() == Some(&"remove") && (rest_has("--force") || rest_has("-f")) => {
+                    return Err(destructive(full_command, "forced worktree removal discards uncommitted work"));
+                }
+                "filter-branch" | "filter-repo" => {
+                    return Err(destructive(full_command, "history rewriting is not allowed"));
+                }
+                "reflog" if rest.first() == Some(&"expire") || rest.first() == Some(&"delete") => {
+                    return Err(destructive(full_command, "reflog deletion is not allowed"));
+                }
+                "update-ref" if rest_has("-d") => {
+                    return Err(destructive(full_command, "deleting refs is not allowed"));
+                }
+                "stash" if rest.first() == Some(&"clear") => {
+                    return Err(destructive(full_command, "`git stash clear` deletes stashed work"));
+                }
+                _ => {}
+            }
+        }
+        "gh" | "gh.exe" => {
+            let sub: Vec<&str> = lower_args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-'))
+                .take(2)
+                .collect();
+            if sub.first() == Some(&"pr") && sub.get(1) == Some(&"merge") {
+                return Err(destructive(
+                    full_command,
+                    if has("--admin") {
+                        "`gh pr merge --admin` bypasses branch protection"
+                    } else {
+                        "agents do not merge PRs; the human merges from AgentDesk's PR panel, one at a time"
+                    },
+                ));
+            }
+            if sub.get(1) == Some(&"delete") && matches!(sub.first(), Some(&"repo") | Some(&"release")) {
+                return Err(destructive(full_command, "deleting GitHub repos/releases is not allowed"));
+            }
+            if sub.first() == Some(&"api")
+                && lower_args.windows(2).any(|w| {
+                    (w[0] == "-x" || w[0] == "--method") && matches!(w[1].as_str(), "delete" | "put" | "patch")
+                })
+            {
+                return Err(destructive(
+                    full_command,
+                    "mutating `gh api` calls (DELETE/PUT/PATCH) need the human",
+                ));
+            }
+        }
+        "rojo" | "rojo.exe" if lower_args.first().map(String::as_str) == Some("upload") => {
+            return Err(destructive(full_command, "publishing the place needs the human"));
+        }
+        "rbxcloud" | "rbxcloud.exe" if has("publish") || has("delete") || has_prefix("datastore") => {
+            return Err(destructive(
+                full_command,
+                "Roblox Open Cloud publish / DataStore changes need the human",
+            ));
+        }
+        "mantle" | "mantle.exe" if has("deploy") || has("destroy") => {
+            return Err(destructive(full_command, "deploying the experience needs the human"));
+        }
+        _ => {}
+    }
+
+    // Any direct Roblox Open Cloud call (place publishing, DataStores, Developer Products)
+    // from a shell tool is human-only.
+    if matches!(
+        cmd_name,
+        "curl" | "curl.exe" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "http" | "xh"
+    ) && lower_args.iter().any(|a| a.contains("apis.roblox.com"))
+    {
+        return Err(destructive(
+            full_command,
+            "Roblox Open Cloud API calls (publish, DataStores, products) need the human",
+        ));
+    }
+
+    Ok(())
+}
+
 fn check_shell_command_compliance(workspace_root: &Path, command: &str) -> Result<(), ComplianceError> {
+    check_shell_command_compliance_depth(workspace_root, command, 0)
+}
+
+fn check_shell_command_compliance_depth(
+    workspace_root: &Path,
+    command: &str,
+    depth: usize,
+) -> Result<(), ComplianceError> {
     let tokens = tokenize_shell_command(command);
 
     // 1. Check EVERY token (and `key=value` RHS like `of=/path` or `--file=/path`) for blocked credential paths
@@ -877,7 +1093,70 @@ fn check_shell_command_compliance(workspace_root: &Path, command: &str) -> Resul
             .take_while(|s| !matches!(*s, ">" | ">>" | ">|"))
             .collect();
 
+        // 3a. Destructive git / GitHub / publishing commands (always enforced).
+        check_destructive_segment(command, &cmd_name, &args)?;
+
+        // 3b. Re-inspect nested shells: `bash -c "..."`, `powershell -Command "..."`, `cmd /c ...`.
+        if depth < MAX_NESTED_SHELL_DEPTH {
+            let is_nested_shell = matches!(
+                cmd_name.as_str(),
+                "bash" | "sh" | "zsh" | "dash" | "bash.exe" | "sh.exe" | "pwsh" | "pwsh.exe"
+                    | "powershell" | "powershell.exe" | "cmd" | "cmd.exe"
+            );
+            if is_nested_shell {
+                if let Some(pos) = args.iter().position(|a| {
+                    let l = a.to_ascii_lowercase();
+                    l == "-c" || l == "-command" || l == "/c" || l == "/k" || l == "-encodedcommand" || l == "-ec"
+                }) {
+                    let flag = args[pos].to_ascii_lowercase();
+                    if flag == "-encodedcommand" || flag == "-ec" {
+                        return Err(destructive(
+                            command,
+                            "encoded PowerShell commands cannot be inspected",
+                        ));
+                    }
+                    let inner = args[pos + 1..].join(" ");
+                    if !inner.trim().is_empty() {
+                        check_shell_command_compliance_depth(workspace_root, &inner, depth + 1)?;
+                    }
+                }
+            }
+        }
+
         match cmd_name.as_str() {
+            // Windows cmd.exe / PowerShell deletes and writes (and their aliases).
+            "del" | "erase" | "rd" | "remove-item" | "ri" | "rmdir.exe" | "set-content" | "add-content"
+            | "out-file" | "new-item" | "ni" | "clear-content" => {
+                let mut skip_next = false;
+                for arg in args {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    let l = arg.to_ascii_lowercase();
+                    // PowerShell parameters that take a non-path value.
+                    if matches!(l.as_str(), "-value" | "-itemtype" | "-encoding" | "-filter" | "-include" | "-exclude") {
+                        skip_next = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') || arg.is_empty() || is_cmd_switch(arg) {
+                        continue;
+                    }
+                    validate_workspace_path(workspace_root, Path::new(arg), true)?;
+                }
+            }
+            "copy" | "xcopy" | "robocopy" | "move" | "copy-item" | "cpi" | "move-item" | "mi"
+            | "rename-item" | "rni" => {
+                let positional: Vec<&str> = args
+                    .into_iter()
+                    .filter(|a| !a.starts_with('-') && !a.is_empty() && !is_cmd_switch(a))
+                    .collect();
+                if let Some(&dest) = positional.last() {
+                    if positional.len() >= 2 {
+                        validate_workspace_path(workspace_root, Path::new(dest), true)?;
+                    }
+                }
+            }
             "rm" | "rmdir" | "touch" | "mkdir" | "truncate" | "chmod" | "chown" | "tee" => {
                 for arg in args {
                     if arg.starts_with('-') || arg.is_empty() {
@@ -1047,6 +1326,37 @@ mod tests {
             assert!(
                 !is_blocked_credential_path(Path::new(path_str)),
                 "Expected normal workspace path to be ALLOWED: {path_str}"
+            );
+        }
+    }
+
+    /// On Windows `Path::is_absolute()` is false for root-relative (`\Windows\x`, `/etc/hosts`) and
+    /// drive-relative (`C:x`) paths, so they must not be treated as workspace-relative.
+    #[test]
+    fn test_root_and_drive_relative_paths_are_not_inside_workspace() {
+        let ws = tempdir().unwrap();
+        let mut cases = vec!["/etc/hosts", "/agentdesk-guard-probe/new.txt"];
+        if cfg!(windows) {
+            cases.extend([
+                r"\Windows\System32\drivers\etc\hosts",
+                r"\agentdesk-guard-probe\new.txt",
+                "C:agentdesk-guard-probe.txt",
+                "Z:agentdesk-guard-probe.txt",
+            ]);
+        }
+        for raw in cases {
+            assert!(
+                validate_workspace_path(ws.path(), Path::new(raw), true).is_err(),
+                "validate_workspace_path accepted {raw}"
+            );
+            assert!(
+                check_tool_input_compliance(
+                    ws.path(),
+                    "Write",
+                    &serde_json::json!({"file_path": raw, "content": "x"})
+                )
+                .is_err(),
+                "check_tool_input_compliance accepted Write to {raw}"
             );
         }
     }
@@ -1276,5 +1586,98 @@ mod tests {
             validate_workspace_dir(Path::new("/tmp/foo/../bar")),
             Err(ComplianceError::PathTraversal { .. })
         ));
+    }
+
+    #[test]
+    fn test_destructive_git_github_and_publish_commands_are_blocked() {
+        let ws = tempdir().unwrap();
+        let bash = |cmd: &str| check_tool_input_compliance(ws.path(), "Bash", &json!({ "command": cmd }));
+        let blocked = [
+            "git push --force origin task/T-002-movement",
+            "git push -f",
+            "git push --force-with-lease origin HEAD",
+            "git push origin main",
+            "git push origin HEAD:main",
+            "git push origin +task/T-002",
+            "git push origin :task/T-002",
+            "git push --delete origin task/T-002",
+            "git -C ../mech-wt/T-003 push -f",
+            "git reset --hard HEAD~1",
+            "git reset --hard",
+            "git clean -fdx",
+            "git clean --force",
+            "git branch -D task/T-004",
+            "git checkout -f main",
+            "git worktree remove --force ../mech-wt/T-002",
+            "git filter-branch --tree-filter x HEAD",
+            "git stash clear",
+            "gh pr merge 12 --admin --squash",
+            "gh pr merge 12 --squash",
+            "gh repo delete owner/mech --yes",
+            "gh api -X DELETE repos/o/r/git/refs/heads/main",
+            "rojo upload --asset_id 1 --api_key k",
+            "rbxcloud experience publish -p 1 -u 2",
+            "curl -X POST https://apis.roblox.com/universes/v1/1/places/2/versions",
+            "echo ok && git push --force",
+            "bash -c \"git reset --hard\"",
+            "powershell -Command \"git push -f\"",
+            "pwsh -EncodedCommand ZQBjAGgAbwA=",
+        ];
+        for cmd in blocked {
+            assert!(
+                matches!(bash(cmd), Err(ComplianceError::DestructiveCommand { .. })),
+                "expected DestructiveCommand for `{cmd}`, got {:?}",
+                bash(cmd)
+            );
+        }
+
+        let allowed = [
+            "git status",
+            "git add -A && git commit -m \"T-002: spike A\"",
+            "git push -u origin task/T-002-movement",
+            "git push origin HEAD",
+            "git fetch origin && git rebase origin/main",
+            "git branch -d task/T-001-setup",
+            "git checkout -- src/client/HUD.luau",
+            "gh pr create --fill --base main",
+            "gh pr checks 12",
+            "gh pr update-branch 12",
+            "rojo build -o build.rbxl",
+            "rojo serve --port 34871",
+            "lune run tests/run.luau",
+        ];
+        for cmd in allowed {
+            assert!(bash(cmd).is_ok(), "expected `{cmd}` to be allowed, got {:?}", bash(cmd));
+        }
+    }
+
+    #[test]
+    fn test_destructive_guard_applies_to_agy_style_shell_tools() {
+        let ws = tempdir().unwrap();
+        let res = check_tool_input_compliance(
+            ws.path(),
+            "run_command",
+            &json!({ "command": "git push --force origin main" }),
+        );
+        assert!(matches!(res, Err(ComplianceError::DestructiveCommand { .. })));
+    }
+
+    #[test]
+    fn test_windows_delete_and_copy_commands_respect_workspace() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let out = outside.path().display().to_string();
+        let bash = |cmd: String| check_tool_input_compliance(ws.path(), "Bash", &json!({ "command": cmd }));
+
+        assert!(bash(format!("Remove-Item -Recurse -Force {out}")).is_err());
+        assert!(bash(format!("rd /s /q {out}")).is_err());
+        assert!(bash(format!("del /f /q {out}")).is_err());
+        assert!(bash(format!("Copy-Item build.rbxl {out}")).is_err());
+        assert!(bash(format!("Set-Content -Path {out} -Value x")).is_err());
+
+        assert!(bash("Remove-Item -Recurse -Force build".to_string()).is_ok());
+        assert!(bash("rd /s /q build".to_string()).is_ok());
+        assert!(bash("Copy-Item build.rbxl test.rbxl".to_string()).is_ok());
+        assert!(bash("Set-Content -Path notes.txt -Value hello".to_string()).is_ok());
     }
 }

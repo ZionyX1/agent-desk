@@ -384,6 +384,56 @@ impl Database {
         self.get_agent(agent_id)
     }
 
+    /// Per-agent totals from the Activity Log since `since_rfc3339` (UTC, RFC 3339).
+    pub fn agent_usage_since(
+        &self,
+        since_rfc3339: &str,
+    ) -> DbResult<Vec<crate::orchestration::summary::AgentUsageRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.agent_id,
+                    COALESCE(MAX(ag.name), MAX(a.agent_name), a.agent_id),
+                    MAX(a.backend),
+                    MAX(ag.status),
+                    SUM(CASE WHEN a.kind = 'prompt' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(a.input_tokens), 0),
+                    COALESCE(SUM(a.output_tokens), 0),
+                    COALESCE(SUM(a.cost_usd), 0.0),
+                    COALESCE(SUM(CASE WHEN a.kind = 'response'
+                        THEN CAST(json_extract(a.detail_json, '$.durationMs') AS INTEGER) END), 0),
+                    SUM(CASE WHEN a.kind = 'error' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN a.kind = 'rate_limit' THEN 1 ELSE 0 END),
+                    MAX(a.timestamp)
+             FROM activity_log a
+             LEFT JOIN agents ag ON ag.id = a.agent_id
+             WHERE a.agent_id IS NOT NULL AND a.timestamp >= ?1
+             GROUP BY a.agent_id
+             ORDER BY MAX(a.timestamp) DESC",
+        )?;
+        let rows = stmt.query_map([since_rfc3339], |r| {
+            Ok(crate::orchestration::summary::AgentUsageRow {
+                agent_id: r.get(0)?,
+                agent_name: r.get(1)?,
+                backend: r.get(2)?,
+                status: r.get(3)?,
+                paused: false,
+                turns: r.get::<_, i64>(4)?.max(0) as u64,
+                input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                output_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                cost_usd: r.get(7)?,
+                busy_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                errors: r.get::<_, i64>(9)?.max(0) as u64,
+                rate_limits: r.get::<_, i64>(10)?.max(0) as u64,
+                last_activity: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Resets stale non-idle agent statuses (`running`, `waiting_approval`, `rate_limited`)
     /// left over from an unclean shutdown or expired session back to `idle` and clears
     /// `rate_limit_reset_at`. Returns the number of affected rows.
@@ -534,6 +584,24 @@ impl Database {
             }
         }
         self.get_thread(thread_id)
+    }
+
+    /// Drops every stored CLI session of an agent (direct threads and channel sessions).
+    /// Used when the agent moves to another backend: the old session ids mean nothing there.
+    pub fn clear_agent_cli_sessions(&self, agent_id: &str) -> DbResult<usize> {
+        let now = now_rfc3339();
+        let conn = self.lock_conn()?;
+        let threads = conn.execute(
+            "UPDATE threads SET cli_session_id = NULL, updated_at = ?1
+             WHERE agent_id = ?2 AND cli_session_id IS NOT NULL",
+            params![now, agent_id],
+        )?;
+        let channels = conn.execute(
+            "UPDATE channel_agent_sessions SET cli_session_id = NULL, updated_at = ?1
+             WHERE agent_id = ?2 AND cli_session_id IS NOT NULL",
+            params![now, agent_id],
+        )?;
+        Ok(threads + channels)
     }
 
     pub fn update_thread_title(&self, thread_id: &str, title: &str) -> DbResult<Thread> {
@@ -701,7 +769,8 @@ impl Database {
         for msg in source_messages {
             let cloned_id = Uuid::new_v4().to_string();
             let attachments_json = serde_json::to_string(&msg.attachments)?;
-            let tool_calls_json = serde_json::to_string(&msg.tool_calls)?;
+            // Tool inputs/results can carry tokens typed on a command line: mask before storing.
+            let tool_calls_json = crate::compliance::redact_json(&serde_json::to_value(&msg.tool_calls)?).to_string();
             let usage_json = msg
                 .usage
                 .as_ref()
@@ -777,7 +846,8 @@ impl Database {
         }
 
         let attachments_json = serde_json::to_string(&saved.attachments)?;
-        let tool_calls_json = serde_json::to_string(&saved.tool_calls)?;
+        // Tool inputs/results can carry tokens typed on a command line: mask before storing.
+        let tool_calls_json = crate::compliance::redact_json(&serde_json::to_value(&saved.tool_calls)?).to_string();
         let usage_json = saved
             .usage
             .as_ref()
@@ -911,6 +981,9 @@ impl Database {
         if saved.timestamp.trim().is_empty() {
             saved.timestamp = now_rfc3339();
         }
+        // Never persist tokens/keys that agents put on command lines or in MCP arguments.
+        saved.summary = crate::compliance::redact_secrets(&saved.summary);
+        saved.detail = saved.detail.as_ref().map(crate::compliance::redact_json);
 
         let detail_json = saved
             .detail
@@ -1044,6 +1117,7 @@ impl Database {
         sanitized.concurrency_cap = sanitized.concurrency_cap.clamp(1, 10);
         sanitized.daily_schedule_cap = sanitized.daily_schedule_cap.clamp(1, 20);
         sanitized.max_delegation_depth = sanitized.max_delegation_depth.clamp(1, 10);
+        sanitized.stream_idle_timeout_secs = sanitized.stream_idle_timeout_secs.clamp(60, 3600);
 
         let json = serde_json::to_string(&sanitized)?;
         let now = now_rfc3339();

@@ -20,6 +20,7 @@ export const TAURI_EVENTS = {
   INBOX_UPDATED: "agentdesk://inbox-updated",
   SCHEDULES_UPDATED: "agentdesk://schedules-updated",
   PROJECTS_UPDATED: "agentdesk://projects-updated",
+  AGENTS_UPDATED: "agentdesk://agents-updated",
 } as const;
 
 // ============================================================================
@@ -123,6 +124,20 @@ export const TAURI_COMMANDS = {
   SAVE_SHARED_SKILL: "save_shared_skill",
   DELETE_SHARED_SKILL: "delete_shared_skill",
   SYNC_ALL_SHARED_SKILLS: "sync_all_shared_skills",
+
+  // Orchestration: dispatch waves + per-task git worktrees (mech-agent-kit PARALLEL.md)
+  PLAN_DISPATCH_WAVE: "plan_dispatch_wave",
+  LIST_TASK_WORKTREES: "list_task_worktrees",
+  CREATE_TASK_WORKTREE: "create_task_worktree",
+  REMOVE_TASK_WORKTREE: "remove_task_worktree",
+  LIST_STUDIO_LEASES: "list_studio_leases",
+  RELEASE_STUDIO_SLOT: "release_studio_slot",
+  LIST_PULL_REQUESTS: "list_pull_requests",
+  MERGE_PULL_REQUEST: "merge_pull_request",
+  UPDATE_PULL_REQUEST_BRANCH: "update_pull_request_branch",
+  SET_AGENT_PAUSED: "set_agent_paused",
+  AGENT_USAGE_SUMMARY: "agent_usage_summary",
+  CREATE_DAILY_SUMMARY: "create_daily_summary",
 } as const;
 
 export type TauriCommandName =
@@ -386,12 +401,25 @@ export interface BackendStatus {
   error: string | null;
 }
 
+export interface QuotaGroup {
+  /** e.g. "Gemini", "Claude and GPT" */
+  name: string;
+  /** e.g. "5h: 100% · weekly: 0%" */
+  summary: string;
+  remainingFraction: number | null;
+  resetAt: string | null;
+  isExhausted: boolean;
+}
+
 export interface BackendQuota {
   backend: BackendKind;
   summary: string;
   remainingFraction: number | null;
   resetAt: string | null;
+  /** True only when every model group is exhausted. */
   isExhausted: boolean;
+  /** Per model-group quota (agy); empty when the CLI reports one pool. */
+  groups?: QuotaGroup[];
 }
 
 export interface ComplianceStatus {
@@ -423,6 +451,10 @@ export interface AppSettings {
   minimizeToTray: boolean;
   notifications: NotificationSettings;
   apiKeyAdapterEnabled: boolean;
+  /** Seconds a CLI turn may stay silent before it is stopped as hung (60–3600). */
+  streamIdleTimeoutSecs: number;
+  /** App-wide Automated mode: auto-approve tools, handoffs and Team Lead plans (guards stay on). */
+  automatedMode: boolean;
 }
 
 // ============================================================================
@@ -683,6 +715,114 @@ export interface AddMcpServerInput {
   commandOrUrl: string;
   args?: string[];
   workspacePath?: string | null;
+  /** Claude Code only: "local" (default, one folder), "user" (all folders/worktrees), "project". */
+  scope?: "local" | "user" | "project" | null;
+}
+
+// ============================================================================
+// Orchestration (dispatch waves + task worktrees)
+// ============================================================================
+
+export type TaskOwner = "implementer" | "claude" | "human";
+
+export interface WaveEntry {
+  taskId: string;
+  title: string;
+  lane: string;
+  owner: TaskOwner;
+  reviewTier: string;
+  needsStudio: boolean;
+  studioSlot: string | null;
+  rojoPort: number | null;
+  branch: string;
+  touches: string[];
+}
+
+export interface HeldBack {
+  taskId: string;
+  reason: string;
+}
+
+export interface WavePlan {
+  date: string;
+  implementersAllowed: number;
+  studioSlots: number;
+  implementersRunning: number;
+  prsAwaitingReview: number;
+  running: string[];
+  entries: WaveEntry[];
+  heldBack: HeldBack[];
+  warnings: string[];
+  summaryText: string;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+  taskId: string | null;
+  isMain: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export interface CreateTaskWorktreeInput {
+  repoPath: string;
+  taskId: string;
+  templateAgentId?: string | null;
+}
+
+export interface StudioLease {
+  slot: string;
+  rojoPort: number;
+  since: string;
+}
+
+export type CiState = "success" | "pending" | "failure" | "none";
+
+export interface PullRequestInfo {
+  number: number;
+  title: string;
+  branch: string;
+  base: string;
+  taskId: string | null;
+  url: string;
+  labels: string[];
+  isDraft: boolean;
+  mergeable: string;
+  mergeState: string;
+  ci: CiState;
+  failingChecks: string[];
+  needsHumanReview: boolean;
+  readyToMerge: boolean;
+  blockers: string[];
+  /** Head commit of the PR branch. */
+  headSha?: string;
+  /** Lane K: "<reviewer> approved @<sha7>" once an independent review approved this head. */
+  independentReview?: string | null;
+}
+
+export interface AgentUsageRow {
+  agentId: string;
+  agentName: string;
+  backend: string | null;
+  status: string | null;
+  paused: boolean;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  busyMs: number;
+  errors: number;
+  rateLimits: number;
+  lastActivity: string | null;
+}
+
+export interface CreatedTaskWorktree {
+  worktree: WorktreeInfo;
+  agent: Agent | null;
+  studioSlot: string | null;
+  rojoPort: number | null;
 }
 
 export interface SkillEntry {
@@ -1018,5 +1158,53 @@ export interface TauriCommandMap {
   sync_all_shared_skills: {
     args: { workspacePath: string };
     result: SharedProjectSkill[];
+  };
+  plan_dispatch_wave: {
+    args: { repoPath: string };
+    result: WavePlan;
+  };
+  list_task_worktrees: {
+    args: { repoPath: string };
+    result: WorktreeInfo[];
+  };
+  create_task_worktree: {
+    args: { input: CreateTaskWorktreeInput };
+    result: CreatedTaskWorktree;
+  };
+  remove_task_worktree: {
+    args: { repoPath: string; taskId: string };
+    result: void;
+  };
+  list_studio_leases: {
+    args: { repoPath: string };
+    result: [string, StudioLease][];
+  };
+  release_studio_slot: {
+    args: { repoPath: string; taskId: string };
+    result: boolean;
+  };
+  list_pull_requests: {
+    args: { repoPath: string };
+    result: PullRequestInfo[];
+  };
+  merge_pull_request: {
+    args: { repoPath: string; number: number; humanConfirmed: boolean };
+    result: PullRequestInfo;
+  };
+  update_pull_request_branch: {
+    args: { repoPath: string; number: number };
+    result: void;
+  };
+  set_agent_paused: {
+    args: { agentId: string; paused: boolean };
+    result: boolean;
+  };
+  agent_usage_summary: {
+    args: Record<string, never>;
+    result: AgentUsageRow[];
+  };
+  create_daily_summary: {
+    args: { repoPath: string | null };
+    result: InboxItem;
   };
 }
