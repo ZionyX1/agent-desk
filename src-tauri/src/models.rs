@@ -550,6 +550,10 @@ pub struct AppSettings {
     /// pauses, concurrency/daily caps and max delegation depth stay enforced.
     #[serde(default)]
     pub automated_mode: bool,
+    /// Game repo main checkout that AgentDesk auto-merges PRs for while Automated mode is on
+    /// (empty = off). See `commands::auto_merge_tick`.
+    #[serde(default)]
+    pub auto_merge_repo_path: String,
 }
 
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u32 = 300;
@@ -571,6 +575,7 @@ impl Default for AppSettings {
             api_key_adapter_enabled: false,
             stream_idle_timeout_secs: DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             automated_mode: false,
+            auto_merge_repo_path: String::new(),
         }
     }
 }

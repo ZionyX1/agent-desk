@@ -164,6 +164,16 @@ pub fn is_review_thread_for(title: &str, number: u64, head_sha: &str) -> bool {
         && title.trim_end().ends_with(&format!("@{}", short_sha(head_sha)))
 }
 
+/// A review written in a channel counts for PR `number` at `head_sha` only if it names both,
+/// e.g. "Reviewed PR #12 at abcdef1".
+pub fn message_reviews_pr(content: &str, number: u64, head_sha: &str) -> bool {
+    if head_sha.is_empty() {
+        return false;
+    }
+    let pr_re = Regex::new(&format!(r"(?i)\bPR\s*#{number}\b")).expect("valid regex");
+    pr_re.is_match(content) && content.contains(short_sha(head_sha))
+}
+
 #[derive(Debug)]
 pub struct ReviewRecord {
     pub reviewer: Agent,
@@ -203,6 +213,47 @@ pub fn independent_approval<'a>(
             "needs an approved review of the current head commit from an agent that did not write it; run request_review"
                 .to_string(),
         ),
+    }
+}
+
+/// Auto-merge rule (Automated mode). `needed` independent approvers (2 for human-review tiers,
+/// else 1) whose approvals come after the last independent "changes requested"; reviews by the
+/// PR author (`author_agent_id`), task agents or the PR branch's own checkout do not count.
+/// Returns the approvers' names.
+pub fn auto_merge_approvers(
+    records: &[ReviewRecord],
+    task_id: Option<&str>,
+    pr_branch: &str,
+    author_agent_id: Option<&str>,
+    needed: usize,
+) -> Result<Vec<String>, String> {
+    let mut valid: Vec<&ReviewRecord> = records
+        .iter()
+        .filter(|r| Some(r.reviewer.id.as_str()) != author_agent_id)
+        .filter(|r| {
+            task_of_agent(&r.reviewer).is_none()
+                && self_review_reason(&r.reviewer, task_id, pr_branch, r.reviewer_branch.as_deref())
+                    .is_none()
+        })
+        .collect();
+    valid.sort_by(|a, b| a.at.cmp(&b.at));
+    let after_last_rejection = match valid.iter().rposition(|r| r.verdict == Verdict::ChangesRequested) {
+        Some(i) => &valid[i + 1..],
+        None => &valid[..],
+    };
+    let mut approvers: Vec<String> = Vec::new();
+    for r in after_last_rejection {
+        if r.verdict == Verdict::Approved && !approvers.contains(&r.reviewer.name) {
+            approvers.push(r.reviewer.name.clone());
+        }
+    }
+    if approvers.len() >= needed {
+        Ok(approvers)
+    } else {
+        Err(format!(
+            "needs {needed} independent approval(s) on the current head, has {}",
+            approvers.len()
+        ))
     }
 }
 
@@ -269,6 +320,38 @@ mod tests {
         assert!(!is_review_thread_for(&t, 12, "9999999aaaa"), "new push needs a new review");
         assert!(!is_review_thread_for(&t, 120, "abcdef1234567"));
         assert!(!is_review_thread_for(&t, 12, ""));
+    }
+
+    #[test]
+    fn auto_merge_needs_independent_approvals_after_the_last_rejection() {
+        let mk = |id: &str, name: &str, v: Verdict, at: &str| {
+            let mut a = agent(name, r"D:\workshop\mech");
+            a.id = id.into();
+            ReviewRecord { reviewer: a, reviewer_branch: None, verdict: v, at: at.into() }
+        };
+        let br = "task/T-004-stat-calc";
+        // One independent approval is enough for the default tier.
+        let r = [mk("rev", "agy-reviewer", Verdict::Approved, "1")];
+        assert_eq!(auto_merge_approvers(&r, Some("T-004"), br, Some("impl"), 1).unwrap(), vec!["agy-reviewer"]);
+        // The author's own approval never counts.
+        let r = [mk("impl", "agy-impl-1", Verdict::Approved, "1")];
+        assert!(auto_merge_approvers(&r, Some("T-004"), br, Some("impl"), 1).is_err());
+        // Risky tier needs two different approvers.
+        let r = [mk("rev", "agy-reviewer", Verdict::Approved, "1"), mk("rev", "agy-reviewer", Verdict::Approved, "2")];
+        assert!(auto_merge_approvers(&r, Some("T-004"), br, Some("impl"), 2).is_err());
+        let r = [mk("rev", "agy-reviewer", Verdict::Approved, "1"), mk("lead", "Mech Game Lead", Verdict::Approved, "2")];
+        assert_eq!(auto_merge_approvers(&r, Some("T-004"), br, Some("impl"), 2).unwrap().len(), 2);
+        // A later "changes requested" cancels earlier approvals.
+        let r = [mk("rev", "agy-reviewer", Verdict::Approved, "1"), mk("lead", "Mech Game Lead", Verdict::ChangesRequested, "2")];
+        assert!(auto_merge_approvers(&r, Some("T-004"), br, Some("impl"), 1).is_err());
+    }
+
+    #[test]
+    fn channel_reviews_must_name_pr_and_head() {
+        assert!(message_reviews_pr("Reviewed PR #12 at abcdef1\nVERDICT: approved", 12, "abcdef1234"));
+        assert!(!message_reviews_pr("Reviewed PR #12\nVERDICT: approved", 12, "abcdef1234"), "head missing");
+        assert!(!message_reviews_pr("Reviewed PR #120 at abcdef1", 12, "abcdef1234"));
+        assert!(!message_reviews_pr("Reviewed PR #12 at abcdef1", 12, ""));
     }
 
     #[test]

@@ -189,9 +189,14 @@ pub fn build_claude_args(request: &TurnRequest) -> Vec<String> {
         agent.workspace_path.clone(),
     ];
 
-    if !agent.model.trim().is_empty() {
+    let (model, effort) = split_model_effort(&agent.model);
+    if !model.is_empty() {
         args.push("--model".to_string());
-        args.push(agent.model.trim().to_string());
+        args.push(model.to_string());
+    }
+    if let Some(level) = effort {
+        args.push("--effort".to_string());
+        args.push(level.to_string());
     }
 
     if !agent.role_prompt.trim().is_empty() {
@@ -214,6 +219,13 @@ pub fn build_claude_args(request: &TurnRequest) -> Vec<String> {
     // so the CLI itself confines file tools to cwd + `--add-dir` and refuses bypassPermissions.
     if !tc.allow_shell {
         args.push("--restricted".to_string());
+    }
+
+    // MCP off: load no MCP servers at all (user- and project-scope ones included). Without this the
+    // CLI loaded every configured server: their tools were callable and their schemas rode along
+    // with every request.
+    if !tc.allow_mcp {
+        args.push("--strict-mcp-config".to_string());
     }
 
     let explicit_disallowed: HashSet<&str> = tc
@@ -376,6 +388,21 @@ pub enum ApprovalPolicyOutcome {
     AutoApprovedReadOnly,
     /// Prompt the user via `StreamEvent::ApprovalRequested` and await UI decision.
     RequireUserApproval { category: ToolCategory },
+}
+
+/// Effort levels `claude --effort` accepts.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Splits an agent model like `claude-opus-5-5:medium` into the CLI model and `--effort` level.
+/// A suffix that is not a known level stays part of the model name.
+pub fn split_model_effort(raw: &str) -> (&str, Option<&str>) {
+    let m = raw.trim();
+    match m.rsplit_once(':') {
+        Some((base, level)) if EFFORT_LEVELS.contains(&level.trim()) && !base.trim().is_empty() => {
+            (base.trim(), Some(level.trim()))
+        }
+        _ => (m, None),
+    }
 }
 
 /// Evaluates the 4-step Approval Gate policy for a `can_use_tool` request:
@@ -794,15 +821,25 @@ impl BackendAdapter for ClaudeCodeAdapter {
     }
 
     async fn list_models(&self) -> Vec<String> {
-        vec![
-            "default".to_string(),
-            "sonnet".to_string(),
-            "opus".to_string(),
-            "haiku".to_string(),
-            "claude-sonnet-5-5".to_string(),
-            "claude-opus-5-5".to_string(),
-            "claude-haiku-5-5".to_string(),
+        let mut models: Vec<String> = [
+            "default",
+            "sonnet",
+            "opus",
+            "haiku",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
         ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // `<model>:<effort>` runs the model with `--effort <effort>`.
+        for base in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            for level in EFFORT_LEVELS {
+                models.push(format!("{base}:{level}"));
+            }
+        }
+        models
     }
 
     async fn active_run_count(&self) -> usize {
@@ -1984,6 +2021,49 @@ mod tests {
         assert!(disallowed_val.contains("Bash"));
         assert!(disallowed_val.contains("WebSearch"));
         assert!(disallowed_val.contains("WebFetch"));
+    }
+
+    #[test]
+    fn model_effort_suffix_becomes_effort_flag() {
+        assert_eq!(split_model_effort("claude-opus-5-5:medium"), ("claude-opus-5-5", Some("medium")));
+        assert_eq!(split_model_effort(" claude-opus-5-5 "), ("claude-opus-5-5", None));
+        assert_eq!(split_model_effort("weird:model"), ("weird:model", None));
+        assert_eq!(split_model_effort(":high"), (":high", None));
+
+        let mut agent = sample_agent();
+        agent.model = "claude-opus-5-5:medium".into();
+        let req = TurnRequest {
+            thread_id: "t-eff".into(),
+            agent,
+            user_prompt: "hi".into(),
+            attachments: vec![],
+            resume_session_id: None,
+            fork_session: false,
+            assistant_message_id: None,
+        };
+        let args = build_claude_args(&req);
+        let m = args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(args[m + 1], "claude-opus-5-5");
+        let e = args.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(args[e + 1], "medium");
+    }
+
+    #[test]
+    fn mcp_off_loads_no_mcp_servers_and_mcp_on_keeps_them() {
+        let mut agent = sample_agent();
+        agent.tool_config.allow_mcp = false;
+        let mut req = TurnRequest {
+            thread_id: "t-mcp".into(),
+            agent,
+            user_prompt: "hi".into(),
+            attachments: vec![],
+            resume_session_id: None,
+            fork_session: false,
+            assistant_message_id: None,
+        };
+        assert!(build_claude_args(&req).contains(&"--strict-mcp-config".to_string()));
+        req.agent.tool_config.allow_mcp = true;
+        assert!(!build_claude_args(&req).contains(&"--strict-mcp-config".to_string()));
     }
 
     #[test]

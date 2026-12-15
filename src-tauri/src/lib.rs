@@ -73,6 +73,31 @@ fn skip_missed_schedules_on_startup(app: &tauri::AppHandle, state: &AppState) {
 }
 
 /// Background cron scheduler loop ticking every 30s while AgentDesk is open.
+/// Every 2 minutes: auto-merge pass (no-op unless Automated mode and an auto-merge repo are set).
+async fn run_auto_merge_loop(
+    app: tauri::AppHandle,
+    state: AppState,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(120));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                commands::auto_merge_tick(&app, &state).await;
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn run_scheduler_loop(
     app: tauri::AppHandle,
     state: AppState,
@@ -233,7 +258,13 @@ pub fn run() {
             }
             let cancel_rx = state.subscribe_scheduler_cancel();
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(run_scheduler_loop(handle, state, cancel_rx));
+            tauri::async_runtime::spawn(run_scheduler_loop(handle, state.clone(), cancel_rx));
+            let auto_merge_cancel = state.subscribe_scheduler_cancel();
+            tauri::async_runtime::spawn(run_auto_merge_loop(
+                app.handle().clone(),
+                state,
+                auto_merge_cancel,
+            ));
             match mcp_config {
                 Ok(Some(cfg)) => {
                     tauri::async_runtime::spawn(mcp_server::serve(app.handle().clone(), cfg));

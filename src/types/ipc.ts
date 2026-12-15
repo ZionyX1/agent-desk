@@ -455,6 +455,8 @@ export interface AppSettings {
   streamIdleTimeoutSecs: number;
   /** App-wide Automated mode: auto-approve tools, handoffs and Team Lead plans (guards stay on). */
   automatedMode: boolean;
+  /** Game repo main checkout AgentDesk auto-merges PRs for in Automated mode (empty = off). */
+  autoMergeRepoPath: string;
 }
 
 // ============================================================================

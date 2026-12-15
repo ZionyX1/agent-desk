@@ -1190,6 +1190,703 @@ fn resolve_initial_channel_targets(content: &str, members: &[Agent]) -> Vec<Agen
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Live channel runs that accept new messages while they run, keyed by channel thread id.
+fn channel_inboxes(
+) -> &'static std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Vec<ChannelQueueItem>>>> {
+    static INBOXES: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<Vec<ChannelQueueItem>>>>,
+    > = std::sync::OnceLock::new();
+    INBOXES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// What one channel hop produced: delegations to queue next, and whether the whole run must stop.
+struct ChannelHopResult {
+    follow_ups: Vec<ChannelQueueItem>,
+    stop: bool,
+}
+
+/// Shared context of one channel run, cloned into every hop task.
+#[derive(Clone)]
+struct ChannelHopCtx {
+    app: AppHandle,
+    state: AppState,
+    initial_channel: Channel,
+    thread: Thread,
+    members: Vec<Agent>,
+    user_attachments: Vec<MessageAttachment>,
+    cancel_rx: watch::Receiver<bool>,
+    /// Work threads with a CLI turn in flight, so a channel Stop can cancel them.
+    active_work_threads: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+/// The agent's own thread for work delegated in `channel` (created on first use).
+fn channel_work_thread(state: &AppState, channel: &Channel, agent: &Agent) -> Result<Thread, String> {
+    let title = format!("#{} · work", channel.name);
+    if let Some(t) = state
+        .db
+        .list_threads(Some(&agent.id))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|t| t.title == title && t.channel_id.is_none())
+    {
+        return Ok(t);
+    }
+    state
+        .db
+        .create_thread(CreateThreadInput {
+            agent_id: agent.id.clone(),
+            title: Some(title),
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Copies an agent's final reply from its work thread into the channel thread and shows it there.
+fn mirror_reply_into_channel(
+    app: &AppHandle,
+    state: &AppState,
+    channel_thread_id: &str,
+    agent_id: &str,
+    work_msg: Message,
+) -> Message {
+    let copy = Message {
+        id: Uuid::new_v4().to_string(),
+        thread_id: channel_thread_id.to_string(),
+        created_at: now_iso(),
+        ..work_msg.clone()
+    };
+    match state.db.insert_message(&copy) {
+        Ok(saved) => {
+            let _ = app.emit(
+                EVENT_STREAM,
+                StreamEvent::TurnCompleted {
+                    thread_id: channel_thread_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    message: saved.clone(),
+                    usage: None,
+                    cli_session_id: None,
+                },
+            );
+            saved
+        }
+        Err(_) => work_msg,
+    }
+}
+
+/// Runs one queued agent turn of a channel run (handoff gate, delta context, session, team plan,
+/// @mention routing). Hops of different agents run concurrently; see `run_channel_orchestration`.
+async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelHopResult {
+    let ChannelHopCtx {
+        app,
+        state,
+        initial_channel,
+        thread,
+        members,
+        user_attachments,
+        mut cancel_rx,
+        active_work_threads,
+    } = ctx;
+    let mut follow_ups: Vec<ChannelQueueItem> = Vec::new();
+    if *cancel_rx.borrow() {
+        return ChannelHopResult { follow_ups, stop: true };
+    }
+
+    // Refresh channel config, member roster, and settings for each hop.
+    let channel = state
+        .db
+        .get_channel(&initial_channel.id)
+        .unwrap_or_else(|_| initial_channel.clone());
+    let refreshed_members: Vec<Agent> = channel
+        .agent_ids
+        .iter()
+        .filter_map(|aid| state.db.get_agent(aid).ok())
+        .collect();
+    let members = if refreshed_members.is_empty() {
+        members.clone()
+    } else {
+        refreshed_members
+    };
+    let settings = state.settings.read().await.clone();
+
+    // 1. Agent-to-agent handoff gate (manual approval or max_delegation_depth guard).
+    if let Some((from_id, from_name)) = &item.from_agent {
+        // Automated mode skips the manual-approval toggle; the depth guard still applies.
+        if let Some(reason) = compliance::check_handoff_gate(
+            channel.require_handoff_approval && !settings.automated_mode,
+            item.hop_depth,
+            settings.max_delegation_depth,
+        ) {
+            let req = ChannelHandoffRequest {
+                request_id: Uuid::new_v4().to_string(),
+                channel_id: channel.id.clone(),
+                thread_id: thread.id.clone(),
+                from_agent_id: from_id.clone(),
+                from_agent_name: from_name.clone(),
+                to_agent_id: item.target_agent.id.clone(),
+                to_agent_name: item.target_agent.name.clone(),
+                prompt_excerpt: truncate_str(&item.prompt_excerpt, 200),
+                hop_depth: item.hop_depth,
+                max_hops: settings.max_delegation_depth,
+                reason: reason.clone(),
+                created_at: now_iso(),
+            };
+
+            let rx = state.register_pending_handoff(req.clone()).await;
+            let _ = app.emit(
+                EVENT_STREAM,
+                StreamEvent::HandoffRequested {
+                    request: req.clone(),
+                },
+            );
+
+            record_activity(
+                &app,
+                &state,
+                ActivityLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now_iso(),
+                    kind: ActivityKind::Approval,
+                    agent_id: Some(item.target_agent.id.clone()),
+                    agent_name: Some(item.target_agent.name.clone()),
+                    thread_id: Some(thread.id.clone()),
+                    backend: Some(item.target_agent.backend),
+                    summary: format!(
+                        "Handoff confirmation requested: {} -> @{} (hop {}/{})",
+                        from_name,
+                        item.target_agent.name,
+                        item.hop_depth,
+                        settings.max_delegation_depth
+                    ),
+                    detail: Some(json!({
+                        "requestId": req.request_id,
+                        "channelId": channel.id,
+                        "reason": reason,
+                    })),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
+                },
+            );
+
+            if settings.notifications.enabled && settings.notifications.on_approval_needed {
+                send_local_notification(
+                    &app,
+                    &format!("AgentDesk — Handoff approval (#{})", channel.name),
+                    &format!(
+                        "{} wants to delegate to @{} (hop {}/{})",
+                        from_name,
+                        item.target_agent.name,
+                        item.hop_depth,
+                        settings.max_delegation_depth
+                    ),
+                );
+            }
+
+            let approved = tokio::select! {
+                decision = rx => decision.unwrap_or(false),
+                _ = cancel_rx.changed() => false,
+            };
+
+            if *cancel_rx.borrow() {
+                return ChannelHopResult { follow_ups, stop: true };
+            }
+            if !approved {
+                return ChannelHopResult { follow_ups, stop: false };
+            }
+        }
+    }
+
+    // 2. Load isolated per-(channel, agent) session and unseen delta messages.
+    let session = state
+        .db
+        .get_channel_agent_session(&channel.id, &item.target_agent.id)
+        .ok()
+        .flatten();
+    let after_msg_id = session
+        .as_ref()
+        .and_then(|s| s.last_seen_message_id.as_deref());
+    let delta_messages = state
+        .db
+        .list_channel_messages_since(&thread.id, after_msg_id)
+        .unwrap_or_default();
+    let delta_prompt = compliance::format_delta_context(
+        &channel.name,
+        &delta_messages,
+        &item.target_agent,
+        &members,
+    );
+
+    // 3. Enforce pause, concurrency cap and rate-limit pauses (zero auto-retry on limits!).
+    //    A full concurrency cap is not a provider limit: the delegation waits in line for a
+    //    free session slot (bounded, cancellable) instead of being dropped.
+    // The CLI turn runs in the agent's own work thread so several agents can run at once
+    // (adapters track one run per thread id); its final reply is mirrored into the channel.
+    let work_thread = match channel_work_thread(&state, &channel, &item.target_agent) {
+        Ok(t) => t,
+        Err(err) => {
+            emit_and_persist_channel_system_error(
+                &app,
+                &state,
+                &thread.id,
+                &item.target_agent.id,
+                Some(&item.target_agent.name),
+                Some(item.target_agent.backend),
+                ActivityKind::Error,
+                &format!("Could not open a work thread for @{}: {err}", item.target_agent.name),
+                Some(json!({ "channelId": channel.id })),
+            );
+            return ChannelHopResult { follow_ups, stop: false };
+        }
+    };
+    let mut acquired = state.acquire_session(&item.target_agent, &work_thread.id);
+    if matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. })) {
+        emit_and_persist_channel_system_error(
+            &app,
+            &state,
+            &thread.id,
+            &item.target_agent.id,
+            Some(&item.target_agent.name),
+            Some(item.target_agent.backend),
+            ActivityKind::System,
+            &format!(
+                "@{} is queued: all session slots are busy. It starts when one frees up (up to {} minutes).",
+                item.target_agent.name,
+                CHANNEL_SLOT_WAIT.as_secs() / 60
+            ),
+            Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth, "queued": true })),
+        );
+        let deadline = tokio::time::Instant::now() + CHANNEL_SLOT_WAIT;
+        while matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. }))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(CHANNEL_SLOT_POLL) => {}
+                _ = cancel_rx.changed() => {}
+            }
+            if *cancel_rx.borrow() {
+                break;
+            }
+            acquired = state.acquire_session(&item.target_agent, &work_thread.id);
+        }
+        if *cancel_rx.borrow() {
+            return ChannelHopResult { follow_ups, stop: true };
+        }
+    }
+    let permit = match acquired {
+        Ok(permit) => permit,
+        Err(err) => {
+            let is_rate_limit = matches!(err, ComplianceError::AgentRateLimited { .. });
+            let reason = format_compliance_error_for_agent(
+                &item.target_agent.name,
+                err,
+                &state,
+                &item.target_agent.id,
+                item.target_agent.backend,
+            );
+            let err_msg = format!(
+                "Channel turn skipped for @{}: {reason}",
+                item.target_agent.name
+            );
+            emit_and_persist_channel_system_error(
+                &app,
+                &state,
+                &thread.id,
+                &item.target_agent.id,
+                Some(&item.target_agent.name),
+                Some(item.target_agent.backend),
+                if is_rate_limit {
+                    ActivityKind::RateLimit
+                } else {
+                    ActivityKind::Error
+                },
+                &err_msg,
+                Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth })),
+            );
+            // Skip ONLY this agent cleanly; remaining queued agents continue without deadlock.
+            return ChannelHopResult { follow_ups, stop: false };
+        }
+    };
+
+    // 4. Register turn pump, mark agent running, and emit `AgentTurnStarted` so UI shows who is speaking.
+    // Show the delegated instructions in the work thread, above the agent's reply.
+    let _ = state.db.insert_message(&Message {
+        id: Uuid::new_v4().to_string(),
+        thread_id: work_thread.id.clone(),
+        role: MessageRole::User,
+        content: format!(
+            "[from #{}{}]
+
+{}",
+            channel.name,
+            item.from_agent
+                .as_ref()
+                .map(|(_, n)| format!(" · {n}"))
+                .unwrap_or_default(),
+            delta_prompt
+        ),
+        thinking: None,
+        agent_id: None,
+        agent_name: None,
+        backend: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        is_error: false,
+        created_at: now_iso(),
+    });
+    let (turn_run_id, turn_done_tx) = state.register_turn_pump(&work_thread.id).await;
+    let _ = state.db.update_thread_running(&work_thread.id, true);
+    if let Ok(mut set) = active_work_threads.lock() {
+        set.insert(work_thread.id.clone());
+    }
+    let assistant_msg_id = Uuid::new_v4().to_string();
+    let _ =
+        state
+            .db
+            .update_agent_status(&item.target_agent.id, AgentStatus::Running, None);
+    emit_agent_status(&app, &item.target_agent.id, AgentStatus::Running, None);
+    emit_compliance_status(&app, &state);
+
+    let _ = app.emit(
+        EVENT_STREAM,
+        StreamEvent::AgentTurnStarted {
+            thread_id: work_thread.id.clone(),
+            agent_id: item.target_agent.id.clone(),
+            agent_name: item.target_agent.name.clone(),
+            backend: item.target_agent.backend,
+            message_id: assistant_msg_id.clone(),
+        },
+    );
+
+    let prior_cli_session = session.as_ref().and_then(|s| s.cli_session_id.clone());
+    let request = TurnRequest {
+        thread_id: work_thread.id.clone(),
+        agent: item.target_agent.clone(),
+        user_prompt: delta_prompt,
+        attachments: if item.hop_depth == 0 {
+            user_attachments.clone()
+        } else {
+            Vec::new()
+        },
+        resume_session_id: prior_cli_session.clone(),
+        fork_session: false,
+        assistant_message_id: Some(assistant_msg_id),
+    };
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<StreamEvent>();
+    if let Err(err) = state.backends.start_turn(request, event_tx).await {
+        drop(permit);
+        let is_latest = state.finish_turn_pump(&work_thread.id, turn_run_id).await;
+        let _ = state.db.update_thread_running(&work_thread.id, false);
+        if let Ok(mut set) = active_work_threads.lock() {
+            set.remove(&work_thread.id);
+        }
+        if is_latest {
+            let _ = state.db.update_agent_status(
+                &item.target_agent.id,
+                AgentStatus::Error,
+                None,
+            );
+            emit_agent_status(&app, &item.target_agent.id, AgentStatus::Error, None);
+        }
+        let _ = turn_done_tx.send(true);
+        emit_compliance_status(&app, &state);
+
+        let err_msg = format!(
+            "Failed to start channel turn for @{}: {err}",
+            item.target_agent.name
+        );
+        emit_and_persist_channel_system_error(
+            &app,
+            &state,
+            &thread.id,
+            &item.target_agent.id,
+            Some(&item.target_agent.name),
+            Some(item.target_agent.backend),
+            ActivityKind::Error,
+            &err_msg,
+            Some(json!({ "channelId": channel.id })),
+        );
+        return ChannelHopResult { follow_ups, stop: false };
+    }
+
+    // 5. Pump this agent's turn to completion (isolated per-channel-agent session).
+    let outcome = pump_turn_events(
+        app.clone(),
+        state.clone(),
+        permit,
+        item.target_agent.clone(),
+        work_thread.id.clone(),
+        event_rx,
+        false,
+        true,
+        Some((turn_run_id, turn_done_tx)),
+    )
+    .await;
+    if let Ok(mut set) = active_work_threads.lock() {
+        set.remove(&work_thread.id);
+    }
+
+    if outcome.stopped || *cancel_rx.borrow() {
+        return ChannelHopResult { follow_ups, stop: true };
+    }
+
+    // 6. Persist updated per-(channel, agent) session and route finalized `@mentions`.
+    if let Some(work_msg) = outcome.completed_message {
+        let completed_msg =
+            mirror_reply_into_channel(&app, &state, &thread.id, &item.target_agent.id, work_msg);
+        let final_sid = outcome.cli_session_id.or(prior_cli_session);
+        // Only advance `last_seen_message_id` on clean completion so an errored or
+        // rate-limited agent does not skip the missed task context when invoked again later.
+        let next_last_seen = if !completed_msg.is_error && !outcome.rate_limited {
+            Some(completed_msg.id.as_str())
+        } else {
+            after_msg_id
+        };
+        let _ = state.db.upsert_channel_agent_session(
+            &channel.id,
+            &item.target_agent.id,
+            final_sid.as_deref(),
+            next_last_seen,
+        );
+
+        if !completed_msg.is_error && !outcome.rate_limited {
+            let mut pause_for_team_plan_approval = false;
+            let mut delegated_agent_ids: HashSet<String> = HashSet::new();
+            let mut active_members = members.clone();
+
+            // Milestone 4: Detect & process Team Lead's `agentdesk-team-plan` block.
+            if let Ok(Some(project)) = state.db.get_project_by_channel(&channel.id) {
+                if project.lead_agent_id.as_deref() == Some(item.target_agent.id.as_str()) {
+                    if let Some(plan_result) = evaluate_team_plan_from_message(
+                        &completed_msg.content,
+                        &project,
+                        settings.api_key_adapter_enabled,
+                        &item.target_agent.name,
+                    ) {
+                        match plan_result {
+                            Ok(validated) => {
+                                if !project.require_team_plan_approval
+                                    || settings.automated_mode
+                                {
+                                    match apply_team_plan_agents(&state, &project, &validated)
+                                        .await
+                                    {
+                                        Ok(created_agents) => {
+                                            let request_id = Uuid::new_v4().to_string();
+                                            let reason = if validated.warnings.is_empty() {
+                                                None
+                                            } else {
+                                                Some(validated.warnings.join(" "))
+                                            };
+                                            let _ = app.emit(
+                                                EVENT_STREAM,
+                                                StreamEvent::TeamPlanResolved {
+                                                    request_id,
+                                                    project_id: project.id.clone(),
+                                                    approved: true,
+                                                    created_agents: created_agents.clone(),
+                                                    reason,
+                                                },
+                                            );
+                                            emit_projects_updated(&app, &state);
+                                            record_activity(
+                                                &app,
+                                                &state,
+                                                ActivityLogEntry {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    timestamp: now_iso(),
+                                                    kind: ActivityKind::System,
+                                                    agent_id: Some(
+                                                        item.target_agent.id.clone(),
+                                                    ),
+                                                    agent_name: Some(
+                                                        item.target_agent.name.clone(),
+                                                    ),
+                                                    thread_id: Some(thread.id.clone()),
+                                                    backend: Some(item.target_agent.backend),
+                                                    summary: format!(
+                                                        "Team plan applied: created {} specialist(s) for {}",
+                                                        created_agents.len(),
+                                                        project.name
+                                                    ),
+                                                    detail: Some(json!({
+                                                        "projectId": project.id,
+                                                        "createdAgents": created_agents
+                                                            .iter()
+                                                            .map(|a| &a.name)
+                                                            .collect::<Vec<_>>(),
+                                                        "warnings": validated.warnings,
+                                                    })),
+                                                    input_tokens: None,
+                                                    output_tokens: None,
+                                                    cost_usd: None,
+                                                },
+                                            );
+
+                                            // Reload members so delegations & @mentions resolve the new specialists.
+                                            if let Ok(refreshed_ch) =
+                                                state.db.get_channel(&channel.id)
+                                            {
+                                                let reloaded: Vec<Agent> = refreshed_ch
+                                                    .agent_ids
+                                                    .iter()
+                                                    .filter_map(|aid| {
+                                                        state.db.get_agent(aid).ok()
+                                                    })
+                                                    .collect();
+                                                if !reloaded.is_empty() {
+                                                    active_members = reloaded;
+                                                }
+                                            }
+
+                                            // Enqueue validated initial delegations (deduplicated).
+                                            for del in &validated.initial_delegations {
+                                                if let Some(target) = find_member_by_name(
+                                                    &active_members,
+                                                    &del.agent_name,
+                                                    Some(&item.target_agent.id),
+                                                ) {
+                                                    if delegated_agent_ids
+                                                        .insert(target.id.clone())
+                                                    {
+                                                        follow_ups.push(ChannelQueueItem {
+                                                            target_agent: target,
+                                                            hop_depth: item.hop_depth + 1,
+                                                            from_agent: Some((
+                                                                item.target_agent.id.clone(),
+                                                                item.target_agent.name.clone(),
+                                                            )),
+                                                            prompt_excerpt: del.task.clone(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let err_msg =
+                                                format!("Failed to apply team plan: {err}");
+                                            emit_and_persist_channel_system_error(
+                                                &app,
+                                                &state,
+                                                &thread.id,
+                                                &item.target_agent.id,
+                                                Some(&item.target_agent.name),
+                                                Some(item.target_agent.backend),
+                                                ActivityKind::Error,
+                                                &err_msg,
+                                                Some(json!({ "projectId": project.id })),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    // Approval required: register pending proposal and pause until user responds.
+                                    let proposal = TeamPlanProposal {
+                                        request_id: Uuid::new_v4().to_string(),
+                                        project_id: project.id.clone(),
+                                        channel_id: channel.id.clone(),
+                                        thread_id: thread.id.clone(),
+                                        lead_agent_id: item.target_agent.id.clone(),
+                                        lead_agent_name: item.target_agent.name.clone(),
+                                        agents: validated.agents,
+                                        initial_delegations: validated.initial_delegations,
+                                        summary: validated.summary,
+                                        created_at: now_iso(),
+                                    };
+                                    state.register_pending_team_plan(proposal.clone()).await;
+                                    let _ = app.emit(
+                                        EVENT_STREAM,
+                                        StreamEvent::TeamPlanProposed {
+                                            proposal: proposal.clone(),
+                                        },
+                                    );
+                                    record_activity(
+                                        &app,
+                                        &state,
+                                        ActivityLogEntry {
+                                            id: Uuid::new_v4().to_string(),
+                                            timestamp: now_iso(),
+                                            kind: ActivityKind::Approval,
+                                            agent_id: Some(item.target_agent.id.clone()),
+                                            agent_name: Some(item.target_agent.name.clone()),
+                                            thread_id: Some(thread.id.clone()),
+                                            backend: Some(item.target_agent.backend),
+                                            summary: format!(
+                                                "Team plan approval requested ({} specialist(s)) for {}",
+                                                proposal.agents.len(),
+                                                project.name
+                                            ),
+                                            detail: Some(json!({
+                                                "requestId": proposal.request_id,
+                                                "projectId": project.id,
+                                                "warnings": validated.warnings,
+                                            })),
+                                            input_tokens: None,
+                                            output_tokens: None,
+                                            cost_usd: None,
+                                        },
+                                    );
+                                    if settings.notifications.enabled
+                                        && settings.notifications.on_approval_needed
+                                    {
+                                        send_local_notification(
+                                            &app,
+                                            &format!(
+                                                "AgentDesk — Team plan approval ({})",
+                                                project.name
+                                            ),
+                                            &format!(
+                                                "{} proposed {} specialist agent(s). Review and approve to create the team.",
+                                                item.target_agent.name,
+                                                proposal.agents.len()
+                                            ),
+                                        );
+                                    }
+                                    pause_for_team_plan_approval = true;
+                                }
+                            }
+                            Err(err_msg) => {
+                                emit_and_persist_channel_system_error(
+                                    &app,
+                                    &state,
+                                    &thread.id,
+                                    &item.target_agent.id,
+                                    Some(&item.target_agent.name),
+                                    Some(item.target_agent.backend),
+                                    ActivityKind::Error,
+                                    &err_msg,
+                                    Some(json!({ "projectId": project.id })),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !pause_for_team_plan_approval {
+                let mentioned_peers = compliance::resolve_mentioned_agents(
+                    &completed_msg.content,
+                    &active_members,
+                    Some(&item.target_agent.id),
+                );
+                for peer in mentioned_peers {
+                    if delegated_agent_ids.insert(peer.id.clone()) {
+                        follow_ups.push(ChannelQueueItem {
+                            target_agent: peer,
+                            hop_depth: item.hop_depth + 1,
+                            from_agent: Some((
+                                item.target_agent.id.clone(),
+                                item.target_agent.name.clone(),
+                            )),
+                            prompt_excerpt: completed_msg.content.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    ChannelHopResult { follow_ups, stop: false }
+}
+
 async fn run_channel_orchestration(
     app: AppHandle,
     state: AppState,
@@ -1214,547 +1911,101 @@ async fn run_channel_orchestration(
         })
         .collect();
 
-    while let Some(item) = queue.pop_front() {
+    // Agents run concurrently (each in its own work thread); one agent handles one hop at a time.
+    let active_work_threads: std::sync::Arc<std::sync::Mutex<HashSet<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let ctx = ChannelHopCtx {
+        app: app.clone(),
+        state: state.clone(),
+        initial_channel: initial_channel.clone(),
+        thread: thread.clone(),
+        members: members.clone(),
+        user_attachments: user_attachments.clone(),
+        cancel_rx: cancel_rx.clone(),
+        active_work_threads: active_work_threads.clone(),
+    };
+    let mut running: tokio::task::JoinSet<ChannelHopResult> = tokio::task::JoinSet::new();
+    let mut busy: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut stop = false;
+    // Messages posted while this run is active join its queue instead of being refused.
+    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Vec<ChannelQueueItem>>();
+    if let Ok(mut map) = channel_inboxes().lock() {
+        map.insert(thread.id.clone(), inbox_tx);
+    }
+    let mut inbox_open = true;
+    loop {
         if *cancel_rx.borrow() {
-            break;
+            stop = true;
         }
-
-        // Refresh channel config, member roster, and settings for each hop.
-        let channel = state
-            .db
-            .get_channel(&initial_channel.id)
-            .unwrap_or_else(|_| initial_channel.clone());
-        let refreshed_members: Vec<Agent> = channel
-            .agent_ids
-            .iter()
-            .filter_map(|aid| state.db.get_agent(aid).ok())
-            .collect();
-        let members = if refreshed_members.is_empty() {
-            members.clone()
-        } else {
-            refreshed_members
-        };
-        let settings = state.settings.read().await.clone();
-
-        // 1. Agent-to-agent handoff gate (manual approval or max_delegation_depth guard).
-        if let Some((from_id, from_name)) = &item.from_agent {
-            // Automated mode skips the manual-approval toggle; the depth guard still applies.
-            if let Some(reason) = compliance::check_handoff_gate(
-                channel.require_handoff_approval && !settings.automated_mode,
-                item.hop_depth,
-                settings.max_delegation_depth,
-            ) {
-                let req = ChannelHandoffRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    channel_id: channel.id.clone(),
-                    thread_id: thread.id.clone(),
-                    from_agent_id: from_id.clone(),
-                    from_agent_name: from_name.clone(),
-                    to_agent_id: item.target_agent.id.clone(),
-                    to_agent_name: item.target_agent.name.clone(),
-                    prompt_excerpt: truncate_str(&item.prompt_excerpt, 200),
-                    hop_depth: item.hop_depth,
-                    max_hops: settings.max_delegation_depth,
-                    reason: reason.clone(),
-                    created_at: now_iso(),
-                };
-
-                let rx = state.register_pending_handoff(req.clone()).await;
-                let _ = app.emit(
-                    EVENT_STREAM,
-                    StreamEvent::HandoffRequested {
-                        request: req.clone(),
-                    },
-                );
-
-                record_activity(
-                    &app,
-                    &state,
-                    ActivityLogEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: now_iso(),
-                        kind: ActivityKind::Approval,
-                        agent_id: Some(item.target_agent.id.clone()),
-                        agent_name: Some(item.target_agent.name.clone()),
-                        thread_id: Some(thread.id.clone()),
-                        backend: Some(item.target_agent.backend),
-                        summary: format!(
-                            "Handoff confirmation requested: {} -> @{} (hop {}/{})",
-                            from_name,
-                            item.target_agent.name,
-                            item.hop_depth,
-                            settings.max_delegation_depth
-                        ),
-                        detail: Some(json!({
-                            "requestId": req.request_id,
-                            "channelId": channel.id,
-                            "reason": reason,
-                        })),
-                        input_tokens: None,
-                        output_tokens: None,
-                        cost_usd: None,
-                    },
-                );
-
-                if settings.notifications.enabled && settings.notifications.on_approval_needed {
-                    send_local_notification(
-                        &app,
-                        &format!("AgentDesk — Handoff approval (#{})", channel.name),
-                        &format!(
-                            "{} wants to delegate to @{} (hop {}/{})",
-                            from_name,
-                            item.target_agent.name,
-                            item.hop_depth,
-                            settings.max_delegation_depth
-                        ),
-                    );
+        while let Ok(items) = inbox_rx.try_recv() {
+            queue.extend(items);
+        }
+        if !stop {
+            let mut waiting: VecDeque<ChannelQueueItem> = VecDeque::new();
+            while let Some(item) = queue.pop_front() {
+                if busy.values().any(|a| *a == item.target_agent.id) {
+                    waiting.push_back(item);
+                    continue;
                 }
-
-                let approved = tokio::select! {
-                    decision = rx => decision.unwrap_or(false),
-                    _ = cancel_rx.changed() => false,
-                };
-
-                if *cancel_rx.borrow() {
-                    break;
+                let agent_id = item.target_agent.id.clone();
+                let handle = running.spawn(run_channel_hop(ctx.clone(), item));
+                busy.insert(handle.id(), agent_id);
+            }
+            queue = waiting;
+        }
+        if running.is_empty() {
+            if inbox_open {
+                // Close the inbox, then take anything that arrived meanwhile.
+                if let Ok(mut map) = channel_inboxes().lock() {
+                    map.remove(&thread.id);
                 }
-                if !approved {
+                inbox_open = false;
+                while let Ok(items) = inbox_rx.try_recv() {
+                    queue.extend(items);
+                }
+                if !stop && !queue.is_empty() {
                     continue;
                 }
             }
-        }
-
-        // 2. Load isolated per-(channel, agent) session and unseen delta messages.
-        let session = state
-            .db
-            .get_channel_agent_session(&channel.id, &item.target_agent.id)
-            .ok()
-            .flatten();
-        let after_msg_id = session
-            .as_ref()
-            .and_then(|s| s.last_seen_message_id.as_deref());
-        let delta_messages = state
-            .db
-            .list_channel_messages_since(&thread.id, after_msg_id)
-            .unwrap_or_default();
-        let delta_prompt = compliance::format_delta_context(
-            &channel.name,
-            &delta_messages,
-            &item.target_agent,
-            &members,
-        );
-
-        // 3. Enforce pause, concurrency cap and rate-limit pauses (zero auto-retry on limits!).
-        //    A full concurrency cap is not a provider limit: the delegation waits in line for a
-        //    free session slot (bounded, cancellable) instead of being dropped.
-        let mut acquired = state.acquire_session(&item.target_agent, &thread.id);
-        if matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. })) {
-            emit_and_persist_channel_system_error(
-                &app,
-                &state,
-                &thread.id,
-                &item.target_agent.id,
-                Some(&item.target_agent.name),
-                Some(item.target_agent.backend),
-                ActivityKind::System,
-                &format!(
-                    "@{} is queued: all session slots are busy. It starts when one frees up (up to {} minutes).",
-                    item.target_agent.name,
-                    CHANNEL_SLOT_WAIT.as_secs() / 60
-                ),
-                Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth, "queued": true })),
-            );
-            let deadline = tokio::time::Instant::now() + CHANNEL_SLOT_WAIT;
-            while matches!(acquired, Err(ComplianceError::ConcurrencyCapReached { .. }))
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::select! {
-                    _ = tokio::time::sleep(CHANNEL_SLOT_POLL) => {}
-                    _ = cancel_rx.changed() => {}
-                }
-                if *cancel_rx.borrow() {
-                    break;
-                }
-                acquired = state.acquire_session(&item.target_agent, &thread.id);
-            }
-            if *cancel_rx.borrow() {
-                break;
-            }
-        }
-        let permit = match acquired {
-            Ok(permit) => permit,
-            Err(err) => {
-                let is_rate_limit = matches!(err, ComplianceError::AgentRateLimited { .. });
-                let reason = format_compliance_error_for_agent(
-                    &item.target_agent.name,
-                    err,
-                    &state,
-                    &item.target_agent.id,
-                    item.target_agent.backend,
-                );
-                let err_msg = format!(
-                    "Channel turn skipped for @{}: {reason}",
-                    item.target_agent.name
-                );
-                emit_and_persist_channel_system_error(
-                    &app,
-                    &state,
-                    &thread.id,
-                    &item.target_agent.id,
-                    Some(&item.target_agent.name),
-                    Some(item.target_agent.backend),
-                    if is_rate_limit {
-                        ActivityKind::RateLimit
-                    } else {
-                        ActivityKind::Error
-                    },
-                    &err_msg,
-                    Some(json!({ "channelId": channel.id, "hopDepth": item.hop_depth })),
-                );
-                // Skip ONLY this agent cleanly; remaining queued agents continue without deadlock.
-                continue;
-            }
-        };
-
-        // 4. Register turn pump, mark agent running, and emit `AgentTurnStarted` so UI shows who is speaking.
-        let (turn_run_id, turn_done_tx) = state.register_turn_pump(&thread.id).await;
-        let assistant_msg_id = Uuid::new_v4().to_string();
-        let _ =
-            state
-                .db
-                .update_agent_status(&item.target_agent.id, AgentStatus::Running, None);
-        emit_agent_status(&app, &item.target_agent.id, AgentStatus::Running, None);
-        emit_compliance_status(&app, &state);
-
-        let _ = app.emit(
-            EVENT_STREAM,
-            StreamEvent::AgentTurnStarted {
-                thread_id: thread.id.clone(),
-                agent_id: item.target_agent.id.clone(),
-                agent_name: item.target_agent.name.clone(),
-                backend: item.target_agent.backend,
-                message_id: assistant_msg_id.clone(),
-            },
-        );
-
-        let prior_cli_session = session.as_ref().and_then(|s| s.cli_session_id.clone());
-        let request = TurnRequest {
-            thread_id: thread.id.clone(),
-            agent: item.target_agent.clone(),
-            user_prompt: delta_prompt,
-            attachments: if item.hop_depth == 0 {
-                user_attachments.clone()
-            } else {
-                Vec::new()
-            },
-            resume_session_id: prior_cli_session.clone(),
-            fork_session: false,
-            assistant_message_id: Some(assistant_msg_id),
-        };
-
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        if let Err(err) = state.backends.start_turn(request, event_tx).await {
-            drop(permit);
-            let is_latest = state.finish_turn_pump(&thread.id, turn_run_id).await;
-            if is_latest {
-                let _ = state.db.update_agent_status(
-                    &item.target_agent.id,
-                    AgentStatus::Error,
-                    None,
-                );
-                emit_agent_status(&app, &item.target_agent.id, AgentStatus::Error, None);
-            }
-            let _ = turn_done_tx.send(true);
-            emit_compliance_status(&app, &state);
-
-            let err_msg = format!(
-                "Failed to start channel turn for @{}: {err}",
-                item.target_agent.name
-            );
-            emit_and_persist_channel_system_error(
-                &app,
-                &state,
-                &thread.id,
-                &item.target_agent.id,
-                Some(&item.target_agent.name),
-                Some(item.target_agent.backend),
-                ActivityKind::Error,
-                &err_msg,
-                Some(json!({ "channelId": channel.id })),
-            );
-            continue;
-        }
-
-        // 5. Pump this agent's turn to completion (isolated per-channel-agent session).
-        let outcome = pump_turn_events(
-            app.clone(),
-            state.clone(),
-            permit,
-            item.target_agent.clone(),
-            thread.id.clone(),
-            event_rx,
-            false,
-            false,
-            Some((turn_run_id, turn_done_tx)),
-        )
-        .await;
-
-        if outcome.stopped || *cancel_rx.borrow() {
             break;
         }
-
-        // 6. Persist updated per-(channel, agent) session and route finalized `@mentions`.
-        if let Some(completed_msg) = outcome.completed_message {
-            let final_sid = outcome.cli_session_id.or(prior_cli_session);
-            // Only advance `last_seen_message_id` on clean completion so an errored or
-            // rate-limited agent does not skip the missed task context when invoked again later.
-            let next_last_seen = if !completed_msg.is_error && !outcome.rate_limited {
-                Some(completed_msg.id.as_str())
-            } else {
-                after_msg_id
-            };
-            let _ = state.db.upsert_channel_agent_session(
-                &channel.id,
-                &item.target_agent.id,
-                final_sid.as_deref(),
-                next_last_seen,
-            );
-
-            if !completed_msg.is_error && !outcome.rate_limited {
-                let mut pause_for_team_plan_approval = false;
-                let mut delegated_agent_ids: HashSet<String> = HashSet::new();
-                let mut active_members = members.clone();
-
-                // Milestone 4: Detect & process Team Lead's `agentdesk-team-plan` block.
-                if let Ok(Some(project)) = state.db.get_project_by_channel(&channel.id) {
-                    if project.lead_agent_id.as_deref() == Some(item.target_agent.id.as_str()) {
-                        if let Some(plan_result) = evaluate_team_plan_from_message(
-                            &completed_msg.content,
-                            &project,
-                            settings.api_key_adapter_enabled,
-                            &item.target_agent.name,
-                        ) {
-                            match plan_result {
-                                Ok(validated) => {
-                                    if !project.require_team_plan_approval
-                                        || settings.automated_mode
-                                    {
-                                        match apply_team_plan_agents(&state, &project, &validated)
-                                            .await
-                                        {
-                                            Ok(created_agents) => {
-                                                let request_id = Uuid::new_v4().to_string();
-                                                let reason = if validated.warnings.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(validated.warnings.join(" "))
-                                                };
-                                                let _ = app.emit(
-                                                    EVENT_STREAM,
-                                                    StreamEvent::TeamPlanResolved {
-                                                        request_id,
-                                                        project_id: project.id.clone(),
-                                                        approved: true,
-                                                        created_agents: created_agents.clone(),
-                                                        reason,
-                                                    },
-                                                );
-                                                emit_projects_updated(&app, &state);
-                                                record_activity(
-                                                    &app,
-                                                    &state,
-                                                    ActivityLogEntry {
-                                                        id: Uuid::new_v4().to_string(),
-                                                        timestamp: now_iso(),
-                                                        kind: ActivityKind::System,
-                                                        agent_id: Some(
-                                                            item.target_agent.id.clone(),
-                                                        ),
-                                                        agent_name: Some(
-                                                            item.target_agent.name.clone(),
-                                                        ),
-                                                        thread_id: Some(thread.id.clone()),
-                                                        backend: Some(item.target_agent.backend),
-                                                        summary: format!(
-                                                            "Team plan applied: created {} specialist(s) for {}",
-                                                            created_agents.len(),
-                                                            project.name
-                                                        ),
-                                                        detail: Some(json!({
-                                                            "projectId": project.id,
-                                                            "createdAgents": created_agents
-                                                                .iter()
-                                                                .map(|a| &a.name)
-                                                                .collect::<Vec<_>>(),
-                                                            "warnings": validated.warnings,
-                                                        })),
-                                                        input_tokens: None,
-                                                        output_tokens: None,
-                                                        cost_usd: None,
-                                                    },
-                                                );
-
-                                                // Reload members so delegations & @mentions resolve the new specialists.
-                                                if let Ok(refreshed_ch) =
-                                                    state.db.get_channel(&channel.id)
-                                                {
-                                                    let reloaded: Vec<Agent> = refreshed_ch
-                                                        .agent_ids
-                                                        .iter()
-                                                        .filter_map(|aid| {
-                                                            state.db.get_agent(aid).ok()
-                                                        })
-                                                        .collect();
-                                                    if !reloaded.is_empty() {
-                                                        active_members = reloaded;
-                                                    }
-                                                }
-
-                                                // Enqueue validated initial delegations (deduplicated).
-                                                for del in &validated.initial_delegations {
-                                                    if let Some(target) = find_member_by_name(
-                                                        &active_members,
-                                                        &del.agent_name,
-                                                        Some(&item.target_agent.id),
-                                                    ) {
-                                                        if delegated_agent_ids
-                                                            .insert(target.id.clone())
-                                                        {
-                                                            queue.push_back(ChannelQueueItem {
-                                                                target_agent: target,
-                                                                hop_depth: item.hop_depth + 1,
-                                                                from_agent: Some((
-                                                                    item.target_agent.id.clone(),
-                                                                    item.target_agent.name.clone(),
-                                                                )),
-                                                                prompt_excerpt: del.task.clone(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Err(err) => {
-                                                let err_msg =
-                                                    format!("Failed to apply team plan: {err}");
-                                                emit_and_persist_channel_system_error(
-                                                    &app,
-                                                    &state,
-                                                    &thread.id,
-                                                    &item.target_agent.id,
-                                                    Some(&item.target_agent.name),
-                                                    Some(item.target_agent.backend),
-                                                    ActivityKind::Error,
-                                                    &err_msg,
-                                                    Some(json!({ "projectId": project.id })),
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        // Approval required: register pending proposal and pause until user responds.
-                                        let proposal = TeamPlanProposal {
-                                            request_id: Uuid::new_v4().to_string(),
-                                            project_id: project.id.clone(),
-                                            channel_id: channel.id.clone(),
-                                            thread_id: thread.id.clone(),
-                                            lead_agent_id: item.target_agent.id.clone(),
-                                            lead_agent_name: item.target_agent.name.clone(),
-                                            agents: validated.agents,
-                                            initial_delegations: validated.initial_delegations,
-                                            summary: validated.summary,
-                                            created_at: now_iso(),
-                                        };
-                                        state.register_pending_team_plan(proposal.clone()).await;
-                                        let _ = app.emit(
-                                            EVENT_STREAM,
-                                            StreamEvent::TeamPlanProposed {
-                                                proposal: proposal.clone(),
-                                            },
-                                        );
-                                        record_activity(
-                                            &app,
-                                            &state,
-                                            ActivityLogEntry {
-                                                id: Uuid::new_v4().to_string(),
-                                                timestamp: now_iso(),
-                                                kind: ActivityKind::Approval,
-                                                agent_id: Some(item.target_agent.id.clone()),
-                                                agent_name: Some(item.target_agent.name.clone()),
-                                                thread_id: Some(thread.id.clone()),
-                                                backend: Some(item.target_agent.backend),
-                                                summary: format!(
-                                                    "Team plan approval requested ({} specialist(s)) for {}",
-                                                    proposal.agents.len(),
-                                                    project.name
-                                                ),
-                                                detail: Some(json!({
-                                                    "requestId": proposal.request_id,
-                                                    "projectId": project.id,
-                                                    "warnings": validated.warnings,
-                                                })),
-                                                input_tokens: None,
-                                                output_tokens: None,
-                                                cost_usd: None,
-                                            },
-                                        );
-                                        if settings.notifications.enabled
-                                            && settings.notifications.on_approval_needed
-                                        {
-                                            send_local_notification(
-                                                &app,
-                                                &format!(
-                                                    "AgentDesk — Team plan approval ({})",
-                                                    project.name
-                                                ),
-                                                &format!(
-                                                    "{} proposed {} specialist agent(s). Review and approve to create the team.",
-                                                    item.target_agent.name,
-                                                    proposal.agents.len()
-                                                ),
-                                            );
-                                        }
-                                        pause_for_team_plan_approval = true;
-                                    }
-                                }
-                                Err(err_msg) => {
-                                    emit_and_persist_channel_system_error(
-                                        &app,
-                                        &state,
-                                        &thread.id,
-                                        &item.target_agent.id,
-                                        Some(&item.target_agent.name),
-                                        Some(item.target_agent.backend),
-                                        ActivityKind::Error,
-                                        &err_msg,
-                                        Some(json!({ "projectId": project.id })),
-                                    );
-                                }
-                            }
+        tokio::select! {
+            Some(items) = inbox_rx.recv(), if inbox_open => {
+                queue.extend(items);
+            }
+            joined = running.join_next_with_id() => {
+                match joined {
+                    Some(Ok((id, result))) => {
+                        busy.remove(&id);
+                        if result.stop {
+                            stop = true;
+                        } else {
+                            queue.extend(result.follow_ups);
                         }
                     }
+                    Some(Err(err)) => {
+                        busy.remove(&err.id());
+                    }
+                    None => {}
                 }
-
-                if !pause_for_team_plan_approval {
-                    let mentioned_peers = compliance::resolve_mentioned_agents(
-                        &completed_msg.content,
-                        &active_members,
-                        Some(&item.target_agent.id),
-                    );
-                    for peer in mentioned_peers {
-                        if delegated_agent_ids.insert(peer.id.clone()) {
-                            queue.push_back(ChannelQueueItem {
-                                target_agent: peer,
-                                hop_depth: item.hop_depth + 1,
-                                from_agent: Some((
-                                    item.target_agent.id.clone(),
-                                    item.target_agent.name.clone(),
-                                )),
-                                prompt_excerpt: completed_msg.content.clone(),
-                            });
-                        }
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    stop = true;
+                    let ids: Vec<String> = active_work_threads
+                        .lock()
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
+                    for id in ids {
+                        let _ = state.backends.cancel_run(&id).await;
                     }
                 }
             }
         }
+    }
+
+    if let Ok(mut map) = channel_inboxes().lock() {
+        map.remove(&thread.id);
     }
 
     // Finalize channel run state cleanly — guarded by `run_id` so a dying orchestration
@@ -2783,11 +3034,77 @@ pub async fn send_channel_message(
         .get_or_create_channel_thread(&channel.id)
         .map_err(|e| e.to_string())?;
 
-    // Guard strictly against concurrent runtime orchestrations on this channel thread.
-    // (Never trust a stale SQLite `is_running` flag after an unclean exit.)
+    // A run is active: add this message to its queue so people can post at any time.
     if state.has_active_channel_run(&thread.id).await {
+        let inbox = channel_inboxes()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&thread.id).cloned());
+        if let Some(inbox) = inbox {
+            let mut members = Vec::with_capacity(channel.agent_ids.len());
+            for aid in &channel.agent_ids {
+                if let Ok(agent) = state.db.get_agent(aid) {
+                    members.push(agent);
+                }
+            }
+            let targets = resolve_initial_channel_targets(&input.content, &members);
+            let saved = state
+                .db
+                .insert_message(&Message {
+                    id: Uuid::new_v4().to_string(),
+                    thread_id: thread.id.clone(),
+                    role: MessageRole::User,
+                    content: input.content.clone(),
+                    thinking: None,
+                    agent_id: None,
+                    agent_name: None,
+                    backend: None,
+                    attachments: input.attachments.clone(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    is_error: false,
+                    created_at: now_iso(),
+                })
+                .map_err(|e| e.to_string())?;
+            let items: Vec<ChannelQueueItem> = targets
+                .iter()
+                .cloned()
+                .map(|target_agent| ChannelQueueItem {
+                    target_agent,
+                    hop_depth: 0,
+                    from_agent: None,
+                    prompt_excerpt: input.content.clone(),
+                })
+                .collect();
+            if inbox.send(items).is_ok() {
+                record_activity(
+                    &app,
+                    state.inner(),
+                    ActivityLogEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: now_iso(),
+                        kind: ActivityKind::Prompt,
+                        agent_id: None,
+                        agent_name: Some(format!("#{}", channel.name)),
+                        thread_id: Some(thread.id.clone()),
+                        backend: None,
+                        summary: truncate_str(&input.content, 140),
+                        detail: Some(json!({
+                            "channelId": channel.id,
+                            "joinedActiveRun": true,
+                            "initialTargets": targets.iter().map(|a| &a.name).collect::<Vec<_>>(),
+                        })),
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                    },
+                );
+                return Ok(saved);
+            }
+            let _ = state.db.delete_message(&saved.id);
+        }
         return Err(
-            "This channel already has an active run; wait for completion or click Stop.".to_string(),
+            "This channel's run is finishing; send the message again in a moment.".to_string(),
         );
     }
     if thread.is_running {
@@ -4889,21 +5206,54 @@ fn review_records_for(
     let Ok(threads) = state.db.list_threads(None) else {
         return Vec::new();
     };
-    threads
-        .into_iter()
-        .filter(|t| rg::is_review_thread_for(&t.title, number, head_sha))
-        .filter_map(|t| {
-            let reviewer = state.db.get_agent(t.agent_id.as_deref()?).ok()?;
-            let msgs = state.db.list_messages_by_thread(&t.id).ok()?;
-            let (verdict, at) = msgs
-                .iter()
-                .rev()
-                .filter(|m| m.role == MessageRole::Assistant && !m.is_error)
-                .find_map(|m| rg::parse_verdict(&m.content).map(|v| (v, m.created_at.clone())))?;
+    let mut records = Vec::new();
+    for t in threads {
+        let pinned = rg::is_review_thread_for(&t.title, number, head_sha);
+        let Ok(msgs) = state.db.list_messages_by_thread(&t.id) else {
+            continue;
+        };
+        for m in msgs.iter().filter(|m| m.role == MessageRole::Assistant && !m.is_error) {
+            // request_review threads are pinned by title; elsewhere (channels) the reply itself
+            // must name the PR and the head commit.
+            if !pinned && !rg::message_reviews_pr(&m.content, number, head_sha) {
+                continue;
+            }
+            let Some(verdict) = rg::parse_verdict(&m.content) else {
+                continue;
+            };
+            let Some(agent_id) = m.agent_id.as_deref().or(t.agent_id.as_deref()) else {
+                continue;
+            };
+            let Ok(reviewer) = state.db.get_agent(agent_id) else {
+                continue;
+            };
             let reviewer_branch = rg::checkout_branch(Path::new(&reviewer.workspace_path));
-            Some(rg::ReviewRecord { reviewer, reviewer_branch, verdict, at })
-        })
-        .collect()
+            records.push(rg::ReviewRecord { reviewer, reviewer_branch, verdict, at: m.created_at.clone() });
+        }
+    }
+    records
+}
+
+/// The agent that first mentioned PR `number` (its PR link or "PR #N"): in channel work that is the
+/// agent that opened it. Its own reviews never count.
+fn find_pr_author_agent(state: &AppState, number: u64) -> Option<String> {
+    let re = regex::Regex::new(&format!(r"(?i)(\bPR\s*#{number}\b|/pull/{number}\b)")).ok()?;
+    let threads = state.db.list_threads(None).ok()?;
+    let mut first: Option<(String, String)> = None;
+    for t in threads {
+        let Ok(msgs) = state.db.list_messages_by_thread(&t.id) else {
+            continue;
+        };
+        for m in msgs.iter().filter(|m| m.role == MessageRole::Assistant && re.is_match(&m.content)) {
+            let Some(agent) = m.agent_id.clone().or_else(|| t.agent_id.clone()) else {
+                continue;
+            };
+            if first.as_ref().map_or(true, |(at, _)| m.created_at < *at) {
+                first = Some((m.created_at.clone(), agent));
+            }
+        }
+    }
+    first.map(|(_, a)| a)
 }
 
 /// Lane K (contracts, written by Claude) PRs merge only after an independent approved review of
@@ -4922,7 +5272,11 @@ fn apply_lane_k_review_gate(
     if !is_lane_k {
         return;
     }
-    let records = review_records_for(state, pr.number, &pr.head_sha);
+    let author = find_pr_author_agent(state, pr.number);
+    let records: Vec<rg::ReviewRecord> = review_records_for(state, pr.number, &pr.head_sha)
+        .into_iter()
+        .filter(|r| Some(&r.reviewer.id) != author.as_ref())
+        .collect();
     match rg::independent_approval(&records, pr.task_id.as_deref(), &pr.branch) {
         Ok(r) => {
             pr.independent_review = Some(format!(
@@ -4934,6 +5288,105 @@ fn apply_lane_k_review_gate(
         Err(e) => {
             pr.blockers.push(format!("lane K: {e}"));
             pr.ready_to_merge = false;
+        }
+    }
+}
+
+/// True when `agent_id` is the Team Lead of any project.
+fn is_project_lead(state: &AppState, agent_id: &str) -> bool {
+    state
+        .db
+        .list_projects()
+        .map(|ps| ps.iter().any(|p| p.lead_agent_id.as_deref() == Some(agent_id)))
+        .unwrap_or(false)
+}
+
+/// One auto-merge pass (Automated mode on and `auto_merge_repo_path` set). AgentDesk itself merges an
+/// open PR when: no blockers (a missing-CI blocker is ignored only while origin/main has no
+/// workflows), lane K gate passed, and independent approvals of the current head exist: 1 for the
+/// default tier, 2 different reviewers for human-review tiers. Authors' own reviews never count.
+pub async fn auto_merge_tick(app: &AppHandle, state: &AppState) {
+    use crate::orchestration::{github, review_guard as rg};
+    let settings = state.settings.read().await.clone();
+    let repo_path = settings.auto_merge_repo_path.trim().to_string();
+    if !settings.automated_mode || repo_path.is_empty() {
+        return;
+    }
+    let Ok(repo) = validated_repo_path(&repo_path) else {
+        return;
+    };
+    let tiers = task_review_tiers(&repo);
+    let lanes = task_lanes(&repo);
+    let Ok(prs) = github::list_pull_requests(&repo, &tiers).await else {
+        return;
+    };
+    if prs.is_empty() {
+        return;
+    }
+    let has_ci = github::repo_has_workflows(&repo).await;
+    for mut pr in prs {
+        apply_lane_k_review_gate(state, &lanes, &mut pr);
+        if pr
+            .blockers
+            .iter()
+            .any(|b| has_ci || !github::is_missing_ci_blocker(b))
+        {
+            continue;
+        }
+        let author = find_pr_author_agent(state, pr.number);
+        let records = review_records_for(state, pr.number, &pr.head_sha);
+        // Two reviewers for risky tiers, and for anything a project Team Lead wrote (its specs,
+        // ADRs, contracts): the Lead never reviews its own work, so two others must.
+        let author_is_lead = author.as_deref().is_some_and(|a| is_project_lead(state, a));
+        let needed = if pr.needs_human_review || author_is_lead { 2 } else { 1 };
+        let Ok(approvers) = rg::auto_merge_approvers(
+            &records,
+            pr.task_id.as_deref(),
+            &pr.branch,
+            author.as_deref(),
+            needed,
+        ) else {
+            continue;
+        };
+        let result =
+            github::merge_pull_request(&repo, pr.number, true, &tiers, Some(&pr.head_sha), !has_ci).await;
+        let (kind, summary) = match &result {
+            Ok(_) => (
+                ActivityKind::System,
+                format!(
+                    "Auto-merged PR #{} ({}) @{} — approved by {}",
+                    pr.number,
+                    pr.title,
+                    rg::short_sha(&pr.head_sha),
+                    approvers.join(", ")
+                ),
+            ),
+            Err(e) => (ActivityKind::Error, format!("Auto-merge of PR #{} failed: {e}", pr.number)),
+        };
+        record_activity(
+            app,
+            state,
+            ActivityLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now_iso(),
+                kind,
+                agent_id: None,
+                agent_name: None,
+                thread_id: None,
+                backend: None,
+                summary,
+                detail: Some(json!({
+                    "pr": pr.number, "branch": pr.branch, "head": pr.head_sha, "taskId": pr.task_id,
+                    "approvers": approvers, "authorAgentId": author, "ciRequired": has_ci,
+                })),
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+            },
+        );
+        // One merge per pass: the next PRs are re-checked against the new main.
+        if result.is_ok() {
+            break;
         }
     }
 }
@@ -5146,6 +5599,7 @@ pub async fn merge_pull_request(
         human_confirmed,
         &tiers,
         Some(&current.head_sha),
+        false,
     )
     .await?;
     record_activity(

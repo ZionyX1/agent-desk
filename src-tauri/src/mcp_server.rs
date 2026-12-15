@@ -9,6 +9,7 @@
 //!   compliance + destructive-command guards); `dispatch_task` re-plans the wave like the Go button.
 //! - `request_review` starts a review in a new thread and refuses a reviewer that wrote the PR;
 //!   `send_message` refuses review requests to task agents and review requests in an old thread.
+//! - `create_project` creates a project (Team Lead + channel), optionally with shell for the Lead.
 //! - `create_agent` adds an agent (never autonomous; shell/web/MCP off unless asked; duplicate
 //!   names refused).
 //! - Deliberately NOT exposed: merging PRs, answering tool approvals, deleting or editing agents,
@@ -30,7 +31,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands;
 use crate::orchestration::review_guard;
 use crate::models::{
-    ActivityKind, ActivityLogEntry, AgentToolConfig, BackendKind, CreateAgentInput, CreateThreadInput,
+    ActivityKind, ActivityLogEntry, AgentToolConfig, BackendKind, CreateAgentInput, CreateProjectInput,
+    CreateThreadInput, SendChannelMessageInput, UpdateAgentInput,
     SendMessageInput, EVENT_ACTIVITY_LOGGED, EVENT_AGENTS_UPDATED,
 };
 use crate::state::AppState;
@@ -335,6 +337,24 @@ fn tool_defs() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
         },
         {
+            "name": "create_project",
+            "description": "Create an AgentDesk project: a Team Lead agent, a linked channel, and shared rules written to CLAUDE.md and AGENTS.md in the workspace. Optionally give the Lead shell access (git, gh) and launch it with the project prompt.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "workspace_path": {"type": "string", "description": "Existing folder; locked after creation."},
+                "description": {"type": "string"},
+                "project_prompt": {"type": "string", "description": "Goal sent to the Lead on launch."},
+                "shared_rules": {"type": "string"},
+                "allowed_backends": {"type": "array", "items": {"type": "string", "enum": ["claude_code", "agy", "gemini_cli", "api_key"]}},
+                "lead_backend": {"type": "string", "enum": ["claude_code", "agy", "gemini_cli", "api_key"]},
+                "lead_model": {"type": "string"},
+                "require_team_plan_approval": {"type": "boolean", "description": "Default true."},
+                "lead_allow_shell": {"type": "boolean", "description": "Default false."},
+                "auto_launch": {"type": "boolean", "description": "Send the project prompt to the Lead now. Default false."}
+            }, "required": ["name", "workspace_path", "allowed_backends", "lead_backend"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
+        },
+        {
             "name": "request_review",
             "description": "Start a review of an open PR in a NEW thread of reviewer_agent_id. Refused when that agent wrote the PR (works in the task's worktree, is the task agent, or has the PR branch checked out). Use this for every review.",
             "inputSchema": {"type": "object", "properties": {
@@ -343,6 +363,15 @@ fn tool_defs() -> Value {
                 "reviewer_agent_id": {"type": "string"},
                 "instructions": {"type": "string", "description": "Extra review instructions (optional)."}
             }, "required": ["repo_path", "pr_number", "reviewer_agent_id"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
+        },
+        {
+            "name": "send_channel_message",
+            "description": "Post a message into a shared channel as the human, starting the normal channel routing (the channel's lead or @mentioned agents reply). Returns at once.",
+            "inputSchema": {"type": "object", "properties": {
+                "channel_id": {"type": "string"},
+                "content": {"type": "string"}
+            }, "required": ["channel_id", "content"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
         },
         {
@@ -499,6 +528,71 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value, S
                 "autonomousMode": agent.autonomous_mode,
             }))
         }
+        "create_project" => {
+            let backend_of = |v: &Value| -> Result<BackendKind, String> {
+                serde_json::from_value(v.clone()).map_err(|_| format!("unknown backend {v}"))
+            };
+            let allowed_backends = args
+                .get("allowed_backends")
+                .and_then(Value::as_array)
+                .ok_or("`allowed_backends` is required")?
+                .iter()
+                .map(backend_of)
+                .collect::<Result<Vec<_>, _>>()?;
+            let lead_backend = backend_of(args.get("lead_backend").ok_or("`lead_backend` is required")?)?;
+            let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let input = CreateProjectInput {
+                name: req(args, "name")?,
+                description: text("description"),
+                workspace_path: req(args, "workspace_path")?,
+                project_prompt: text("project_prompt"),
+                shared_rules: text("shared_rules"),
+                allowed_backends,
+                lead_backend,
+                lead_model: text("lead_model"),
+                require_team_plan_approval: flag(args, "require_team_plan_approval", true),
+                // Launch only after the Lead's tools are set, below.
+                auto_launch: false,
+            };
+            let project = commands::create_project(app.clone(), st(), input).await?;
+            let lead_id = project.lead_agent_id.clone().ok_or("project has no lead agent")?;
+            if flag(args, "lead_allow_shell", false) {
+                let lead = st().db.get_agent(&lead_id).map_err(|e| e.to_string())?;
+                st().db
+                    .update_agent(UpdateAgentInput {
+                        id: lead_id.clone(),
+                        name: None,
+                        avatar: None,
+                        role_prompt: None,
+                        backend: None,
+                        model: None,
+                        workspace_path: None,
+                        tool_config: Some(AgentToolConfig { allow_shell: true, ..lead.tool_config }),
+                        auto_approve_readonly: None,
+                        autonomous_mode: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            log_activity(
+                app,
+                ActivityKind::System,
+                format!("MCP create_project `{}` ({})", project.name, project.workspace_path),
+                Some(json!({"projectId": project.id, "leadAgentId": lead_id})),
+            );
+            emit_agents_updated(app).await;
+            let launched = if flag(args, "auto_launch", false) {
+                Some(commands::launch_project_lead(app.clone(), st(), project.id.clone(), None).await?.id)
+            } else {
+                None
+            };
+            Ok(json!({
+                "projectId": project.id,
+                "leadAgentId": lead_id,
+                "channelId": project.channel_id,
+                "workspacePath": project.workspace_path,
+                "launchedMessageId": launched,
+            }))
+        }
         "request_review" => {
             let repo_path = req(args, "repo_path")?;
             let number = args
@@ -573,6 +667,28 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value, S
                 "reviewer": reviewer.name,
                 "note": "Review started in a new thread. Poll get_thread_messages(thread_id); the last line is the verdict.",
             }))
+        }
+        "send_channel_message" => {
+            let channel_id = req(args, "channel_id")?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("`content` is required")?
+                .to_string();
+            log_activity(
+                app,
+                ActivityKind::System,
+                format!("MCP send_channel_message to channel {channel_id}"),
+                Some(json!({"channelId": channel_id, "contentLength": content.len()})),
+            );
+            let msg = commands::send_channel_message(
+                app.clone(),
+                st(),
+                SendChannelMessageInput { channel_id: channel_id.clone(), content, attachments: Vec::new() },
+            )
+            .await?;
+            Ok(json!({"channelId": channel_id, "messageId": msg.id}))
         }
         "send_message" => {
             let content = args
@@ -773,7 +889,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), 15);
         for banned in ["merge", "approval_respond", "respond", "delete", "remove", "settings", "api_key", "memory", "pause"] {
             assert!(
                 !names.iter().any(|n| n.contains(banned) && *n != "list_pending_approvals"),
