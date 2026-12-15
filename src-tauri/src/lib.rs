@@ -2,6 +2,7 @@ pub mod backends;
 pub mod commands;
 pub mod compliance;
 pub mod db;
+pub mod mcp_server;
 pub mod models;
 pub mod orchestration;
 pub mod state;
@@ -207,6 +208,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before any thread or child process exists: children must never inherit the MCP token.
+    let mcp_config = mcp_server::take_config_from_env();
     let app_state = AppState::new().unwrap_or_else(|err| {
         tracing::error!(
             "Failed to open default AgentDesk database ({err}); falling back to in-memory database"
@@ -231,6 +234,13 @@ pub fn run() {
             let cancel_rx = state.subscribe_scheduler_cancel();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(run_scheduler_loop(handle, state, cancel_rx));
+            match mcp_config {
+                Ok(Some(cfg)) => {
+                    tauri::async_runtime::spawn(mcp_server::serve(app.handle().clone(), cfg));
+                }
+                Ok(None) => {}
+                Err(e) => mcp_server::log_activity(app.handle(), models::ActivityKind::Error, e, None),
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

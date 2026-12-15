@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const PR_FIELDS: &str =
-    "number,title,headRefName,baseRefName,isDraft,labels,mergeable,mergeStateStatus,statusCheckRollup,url";
+    "number,title,headRefName,headRefOid,baseRefName,isDraft,labels,mergeable,mergeStateStatus,statusCheckRollup,url";
 
 /// Review-tier tags that require the human to merge (PARALLEL.md §6).
 pub const HUMAN_MERGE_TAGS: &[&str] = &[
@@ -60,6 +60,12 @@ pub struct PullRequestInfo {
     pub needs_human_review: bool,
     pub ready_to_merge: bool,
     pub blockers: Vec<String>,
+    /// Head commit of the PR branch (`headRefOid`).
+    #[serde(default)]
+    pub head_sha: String,
+    /// Lane K only: "<reviewer> approved @<sha7>" when an independent review approved this head.
+    #[serde(default)]
+    pub independent_review: Option<String>,
 }
 
 fn s(v: &JsonValue, k: &str) -> String {
@@ -191,6 +197,8 @@ pub fn parse_pull_request(v: &JsonValue, task_tiers: &HashMap<String, String>) -
         needs_human_review,
         ready_to_merge: blockers.is_empty(),
         blockers,
+        head_sha: s(v, "headRefOid"),
+        independent_review: None,
     }
 }
 
@@ -249,6 +257,19 @@ pub async fn list_pull_requests(
         .unwrap_or_default())
 }
 
+/// One PR, re-read from GitHub now.
+pub async fn view_pull_request(
+    repo: &Path,
+    number: u64,
+    task_tiers: &HashMap<String, String>,
+) -> Result<PullRequestInfo, String> {
+    let n = number.to_string();
+    let out = run_gh(repo, &["pr", "view", &n, "--json", PR_FIELDS]).await?;
+    let v: JsonValue =
+        serde_json::from_str(&out).map_err(|e| format!("Unexpected `gh pr view` output: {e}"))?;
+    Ok(parse_pull_request(&v, task_tiers))
+}
+
 fn merge_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -260,6 +281,7 @@ pub async fn merge_pull_request(
     number: u64,
     human_confirmed: bool,
     task_tiers: &HashMap<String, String>,
+    expected_head: Option<&str>,
 ) -> Result<PullRequestInfo, String> {
     let _queue = merge_lock()
         .try_lock()
@@ -280,7 +302,19 @@ pub async fn merge_pull_request(
             "PR #{number} is claude-required: confirm that Claude and you reviewed it before merging."
         ));
     }
-    run_gh(repo, &["pr", "merge", &n, "--squash"]).await?;
+    if let Some(expected) = expected_head.filter(|h| !h.is_empty()) {
+        if pr.head_sha != expected {
+            return Err(format!(
+                "PR #{number} got new commits since it was checked; review it again before merging."
+            ));
+        }
+    }
+    if pr.head_sha.is_empty() {
+        run_gh(repo, &["pr", "merge", &n, "--squash"]).await?;
+    } else {
+        // GitHub refuses the merge if the branch moved after this check.
+        run_gh(repo, &["pr", "merge", &n, "--squash", "--match-head-commit", &pr.head_sha]).await?;
+    }
     Ok(pr)
 }
 

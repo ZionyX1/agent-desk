@@ -141,6 +141,7 @@ impl AppState {
         let limiter = UsageLimiter::new(settings.concurrency_cap, settings.daily_schedule_cap);
         backends.set_api_key_adapter_enabled(settings.api_key_adapter_enabled);
         crate::backends::set_stream_idle_timeout_secs(settings.stream_idle_timeout_secs);
+        crate::backends::set_automated_mode(settings.automated_mode);
 
         let (scheduler_cancel_tx, _) = watch::channel(false);
 
@@ -201,6 +202,7 @@ impl AppState {
         self.backends
             .set_api_key_adapter_enabled(settings.api_key_adapter_enabled);
         crate::backends::set_stream_idle_timeout_secs(settings.stream_idle_timeout_secs);
+        crate::backends::set_automated_mode(settings.automated_mode);
         let mut guard = self.settings.write().await;
         *guard = settings;
     }

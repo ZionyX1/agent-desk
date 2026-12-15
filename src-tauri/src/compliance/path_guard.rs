@@ -1330,6 +1330,37 @@ mod tests {
         }
     }
 
+    /// On Windows `Path::is_absolute()` is false for root-relative (`\Windows\x`, `/etc/hosts`) and
+    /// drive-relative (`C:x`) paths, so they must not be treated as workspace-relative.
+    #[test]
+    fn test_root_and_drive_relative_paths_are_not_inside_workspace() {
+        let ws = tempdir().unwrap();
+        let mut cases = vec!["/etc/hosts", "/agentdesk-guard-probe/new.txt"];
+        if cfg!(windows) {
+            cases.extend([
+                r"\Windows\System32\drivers\etc\hosts",
+                r"\agentdesk-guard-probe\new.txt",
+                "C:agentdesk-guard-probe.txt",
+                "Z:agentdesk-guard-probe.txt",
+            ]);
+        }
+        for raw in cases {
+            assert!(
+                validate_workspace_path(ws.path(), Path::new(raw), true).is_err(),
+                "validate_workspace_path accepted {raw}"
+            );
+            assert!(
+                check_tool_input_compliance(
+                    ws.path(),
+                    "Write",
+                    &serde_json::json!({"file_path": raw, "content": "x"})
+                )
+                .is_err(),
+                "check_tool_input_compliance accepted Write to {raw}"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_workspace_path_containment_traversal_and_symlinks() {
         let ws = tempdir().unwrap();

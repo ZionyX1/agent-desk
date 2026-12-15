@@ -60,6 +60,7 @@ export interface TauriEventPayloadMap {
   [TAURI_EVENTS.INBOX_UPDATED]: InboxItem;
   [TAURI_EVENTS.SCHEDULES_UPDATED]: Schedule[];
   [TAURI_EVENTS.PROJECTS_UPDATED]: Project[];
+  [TAURI_EVENTS.AGENTS_UPDATED]: Agent[];
 }
 
 export type TauriEventName = keyof TauriEventPayloadMap;
@@ -544,10 +545,26 @@ function createInitialMockState(): MockState {
   const backendQuotas: BackendQuota[] = [
     {
       backend: "agy",
-      summary: "5h: 89% · weekly: 97%",
-      remainingFraction: 0.89,
-      resetAt: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+      summary: "Gemini: 5h: 89% · weekly: 97% | Claude and GPT: weekly: 0%",
+      remainingFraction: 0,
+      resetAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
       isExhausted: false,
+      groups: [
+        {
+          name: "Gemini",
+          summary: "5h: 89% · weekly: 97%",
+          remainingFraction: 0.89,
+          resetAt: new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(),
+          isExhausted: false,
+        },
+        {
+          name: "Claude and GPT",
+          summary: "weekly: 0%",
+          remainingFraction: 0,
+          resetAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+          isExhausted: true,
+        },
+      ],
     },
   ];
 
@@ -736,6 +753,7 @@ function createInitialMockState(): MockState {
       },
       apiKeyAdapterEnabled: false,
       streamIdleTimeoutSecs: 300,
+      automatedMode: false,
     },
     activeTimers: {},
     listeners: {},

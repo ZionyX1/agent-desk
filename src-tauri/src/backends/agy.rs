@@ -239,7 +239,7 @@ pub fn evaluate_agy_approval_policy(
         }
     }
 
-    if agent.autonomous_mode {
+    if agent.autonomous_mode || crate::backends::automated_mode() {
         return ApprovalPolicyOutcome::AutoApprovedAutonomous;
     }
 
@@ -2499,7 +2499,7 @@ mod tests {
             }
             if let Some(p) = input.get("file_path").and_then(|v| v.as_str()) {
                 let candidate = Path::new(p);
-                if candidate.is_absolute() && !candidate.starts_with(workspace) {
+                if candidate.has_root() && !candidate.starts_with(workspace) {
                     return Err(format!("Path outside workspace: {}", p));
                 }
             }

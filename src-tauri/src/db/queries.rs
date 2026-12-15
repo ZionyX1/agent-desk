@@ -586,6 +586,24 @@ impl Database {
         self.get_thread(thread_id)
     }
 
+    /// Drops every stored CLI session of an agent (direct threads and channel sessions).
+    /// Used when the agent moves to another backend: the old session ids mean nothing there.
+    pub fn clear_agent_cli_sessions(&self, agent_id: &str) -> DbResult<usize> {
+        let now = now_rfc3339();
+        let conn = self.lock_conn()?;
+        let threads = conn.execute(
+            "UPDATE threads SET cli_session_id = NULL, updated_at = ?1
+             WHERE agent_id = ?2 AND cli_session_id IS NOT NULL",
+            params![now, agent_id],
+        )?;
+        let channels = conn.execute(
+            "UPDATE channel_agent_sessions SET cli_session_id = NULL, updated_at = ?1
+             WHERE agent_id = ?2 AND cli_session_id IS NOT NULL",
+            params![now, agent_id],
+        )?;
+        Ok(threads + channels)
+    }
+
     pub fn update_thread_title(&self, thread_id: &str, title: &str) -> DbResult<Thread> {
         let now = now_rfc3339();
         {

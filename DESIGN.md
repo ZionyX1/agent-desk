@@ -64,6 +64,7 @@ Enforced in Rust code + covered by automated unit tests:
 - **Autonomous mode (per-agent toggle, OFF by default):**
   - Explicit per-agent switch allowing the agent to auto-approve tool calls without prompting (clearly badged in the chat header).
   - **Compliance Path Guard ALWAYS stays active** even in autonomous mode: any tool request targeting blocked credential/OAuth paths or writes outside the workspace is automatically denied.
+- **Automated mode (app-wide toggle in the status bar, OFF by default):** treats every agent as autonomous, skips the per-channel handoff approval and the per-project team-plan approval. The Path Guard, rate-limit pause (no retry loops), concurrency/daily caps and max delegation depth stay enforced.
 
 ### 2.7 Shared Channels & `@mention` Routing (Milestone 2)
 - Each agent maintains an isolated CLI session per `(channel_id, agent_id)`.

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   AtSign,
   CheckCircle2,
   Crown,
@@ -42,12 +43,14 @@ import { MessageBubble } from "./MessageBubble";
 import { ApprovalCard } from "./ApprovalCard";
 import { HandoffCard } from "./HandoffCard";
 import { TeamPlanCard } from "./TeamPlanCard";
+import { SwitchBackendModal } from "./SwitchBackendModal";
 
 function formatMentionToken(name: string): string {
   return /\s/.test(name) ? `@"${name}" ` : `@${name} `;
 }
 
 export const ChatPane: React.FC = () => {
+  const [switchingAgent, setSwitchingAgent] = useState<Agent | null>(null);
   const {
     projects,
     agents,
@@ -665,8 +668,17 @@ export const ChatPane: React.FC = () => {
                 >
                   {getBackendShortLabel(selectedAgent.backend)}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setSwitchingAgent(selectedAgent)}
+                  title={t("switchBackend.button")}
+                  aria-label={t("switchBackend.button")}
+                  className="shrink-0 rounded p-0.5 text-slate-500 transition hover:bg-desk-panel hover:text-slate-200"
+                >
+                  <ArrowLeftRight className="h-3 w-3" />
+                </button>
 
-                {selectedAgent.autonomousMode && (
+                {(selectedAgent.autonomousMode || settings.automatedMode) && (
                   <span
                     title={t("chat.autonomousBadgeTooltip")}
                     className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300"
@@ -1212,6 +1224,7 @@ export const ChatPane: React.FC = () => {
           </div>
         </div>
       </div>
+      <SwitchBackendModal agent={switchingAgent} onClose={() => setSwitchingAgent(null)} />
     </main>
   );
 };

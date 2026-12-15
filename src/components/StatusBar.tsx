@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -12,12 +12,22 @@ import {
   Terminal,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
-import type { BackendKind, BackendStatus } from "@/types/ipc";
+import type { BackendKind, BackendStatus, QuotaGroup } from "@/types/ipc";
 import { useAppStore } from "@/lib/store";
 import { formatCountdown, getBackendShortLabel } from "@/lib/format";
 
 const DISPLAY_BACKENDS: BackendKind[] = ["claude_code", "agy"];
+
+/** A model group at or below this remaining share is shown as "low". */
+const LOW_QUOTA = 0.05;
+
+function groupLevel(g: QuotaGroup): "out" | "low" | "ok" {
+  if (g.isExhausted) return "out";
+  if (g.remainingFraction !== null && g.remainingFraction <= LOW_QUOTA) return "low";
+  return "ok";
+}
 
 const DEFAULT_INSTALL_INFO: Record<
   BackendKind,
@@ -50,8 +60,10 @@ export const StatusBar: React.FC = () => {
     settings,
     apiKeyStatuses,
     refreshAllBackends,
+    refreshBackendQuotas,
     openBackendLogin,
     openSettings,
+    updateSettings,
     reportError,
     t,
   } = useAppStore();
@@ -61,6 +73,14 @@ export const StatusBar: React.FC = () => {
     useState<BackendStatus | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastQuotaFetchMs = useRef(0);
+
+  // Hovering a backend pill refreshes quotas (throttled: `agy usage` spawns a CLI process).
+  const handlePillHover = () => {
+    if (Date.now() - lastQuotaFetchMs.current < 30_000) return;
+    lastQuotaFetchMs.current = Date.now();
+    void refreshBackendQuotas();
+  };
 
   const activeBackends: BackendKind[] = [...DISPLAY_BACKENDS];
   const geminiStatus = backendStatuses.find((b) => b.backend === "gemini_cli");
@@ -104,11 +124,19 @@ export const StatusBar: React.FC = () => {
     Object.values(complianceStatus.rateLimitedAgents)[0] ??
     null;
 
+  // Model groups that are spent or nearly spent, per backend (shown on the right of the bar).
+  const groupAlerts = backendQuotas.flatMap((q) =>
+    (q.groups ?? [])
+      .filter((g) => groupLevel(g) !== "ok")
+      .map((g) => ({ backend: q.backend, group: g, level: groupLevel(g) })),
+  );
+  const needsTick = Boolean(anyRateLimitResetAt) || groupAlerts.some((a) => a.group.resetAt);
+
   useEffect(() => {
-    if (!anyRateLimitResetAt) return;
+    if (!needsTick) return;
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [anyRateLimitResetAt]);
+  }, [needsTick]);
 
   const countdown = formatCountdown(anyRateLimitResetAt, nowMs);
 
@@ -156,14 +184,39 @@ export const StatusBar: React.FC = () => {
                   : status.authenticated
                     ? "bg-emerald-400"
                     : "bg-amber-400";
+            const groups = quota?.groups ?? [];
+            const quotaLine = isApiKey || !status.installed
+              ? null
+              : quota && groups.length > 0
+                ? [
+                    t("statusBar.quotaRemaining", { summary: "" }).trim(),
+                    ...groups.map((g) => {
+                      const left = formatCountdown(g.resetAt, nowMs);
+                      return `  • ${g.name}: ${g.summary}${
+                        groupLevel(g) !== "ok" && left
+                          ? ` (${t("statusBar.quotaResetsIn", { countdown: left })})`
+                          : ""
+                      }`;
+                    }),
+                  ].join("\n")
+                : quota
+                  ? t("statusBar.quotaRemaining", { summary: quota.summary })
+                  : status.backend === "claude_code" && status.authenticated
+                    ? t("statusBar.quotaUnknown")
+                    : null;
             const pillTitle = [
-              shortName,
-              status.version ? `v${status.version}` : null,
-              status.binaryPath ? status.binaryPath : null,
-              status.error ? `${t("statusBar.backendError")}: ${status.error}` : null,
+              [
+                shortName,
+                status.version ? `v${status.version}` : null,
+                status.binaryPath ? status.binaryPath : null,
+                status.error ? `${t("statusBar.backendError")}: ${status.error}` : null,
+              ]
+                .filter(Boolean)
+                .join(" • "),
+              quotaLine,
             ]
               .filter(Boolean)
-              .join(" • ");
+              .join("\n");
 
             return (
               <React.Fragment key={status.backend}>
@@ -171,6 +224,7 @@ export const StatusBar: React.FC = () => {
 
                 <div
                   title={pillTitle}
+                  onMouseEnter={isApiKey ? undefined : handlePillHover}
                   className="flex items-center gap-1.5 shrink-0"
                 >
                   <span className={`h-2 w-2 rounded-full ${dotClass}`} />
@@ -242,19 +296,38 @@ export const StatusBar: React.FC = () => {
                         </button>
                       )}
 
-                      {quota && (
-                        <span
-                          className={`hidden md:inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                            quota.isExhausted
-                              ? "bg-rose-500/15 text-rose-300"
-                              : "bg-desk-panel text-cyan-200/90 border border-desk-border"
-                          }`}
-                        >
-                          {quota.isExhausted
-                            ? t("statusBar.quotaExhausted")
-                            : quota.summary}
-                        </span>
-                      )}
+                      {quota && groups.length > 0
+                        ? groups.map((g) => {
+                            const level = groupLevel(g);
+                            return (
+                              <span
+                                key={g.name}
+                                className={`hidden md:inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  level === "out"
+                                    ? "bg-rose-500/15 text-rose-300"
+                                    : level === "low"
+                                      ? "bg-amber-500/15 text-amber-200"
+                                      : "bg-desk-panel text-cyan-200/90 border border-desk-border"
+                                }`}
+                              >
+                                <span className="font-sans font-medium">{g.name}</span>
+                                {level === "out" ? t("statusBar.quotaExhausted") : g.summary}
+                              </span>
+                            );
+                          })
+                        : quota && (
+                            <span
+                              className={`hidden md:inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                quota.isExhausted
+                                  ? "bg-rose-500/15 text-rose-300"
+                                  : "bg-desk-panel text-cyan-200/90 border border-desk-border"
+                              }`}
+                            >
+                              {quota.isExhausted
+                                ? t("statusBar.quotaExhausted")
+                                : quota.summary}
+                            </span>
+                          )}
                     </>
                   ) : (
                     <button
@@ -285,6 +358,29 @@ export const StatusBar: React.FC = () => {
         <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
+            aria-pressed={settings.automatedMode}
+            onClick={() =>
+              void updateSettings({ ...settings, automatedMode: !settings.automatedMode })
+            }
+            title={t(
+              settings.automatedMode
+                ? "statusBar.automatedOnTooltip"
+                : "statusBar.automatedOffTooltip",
+            )}
+            className={
+              settings.automatedMode
+                ? "flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/20 px-1.5 py-0.5 font-medium text-amber-200 transition hover:bg-amber-500/30"
+                : "flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 transition hover:bg-desk-panel hover:text-white"
+            }
+          >
+            <Zap className="h-3 w-3" />
+            {t(settings.automatedMode ? "statusBar.automatedOn" : "statusBar.automatedOff")}
+          </button>
+
+          <span className="text-slate-700">|</span>
+
+          <button
+            type="button"
             onClick={() => openSettings("usageCaps")}
             className="rounded px-1.5 py-0.5 text-slate-300 transition hover:bg-desk-panel hover:text-white"
           >
@@ -301,6 +397,28 @@ export const StatusBar: React.FC = () => {
               <ShieldAlert className="h-3.5 w-3.5" />
               {t("statusBar.usageRateLimited", {
                 countdown: countdown || "…",
+              })}
+            </span>
+          ) : groupAlerts.length > 0 ? (
+            <span className="flex items-center gap-1.5">
+              {groupAlerts.map(({ backend, group, level }) => {
+                const left = formatCountdown(group.resetAt, nowMs);
+                return (
+                  <span
+                    key={`${backend}:${group.name}`}
+                    title={`${getBackendShortLabel(backend)} · ${group.name}: ${group.summary}`}
+                    className={`flex items-center gap-1 font-medium ${
+                      level === "out" ? "text-rose-300" : "text-amber-200"
+                    }`}
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    {t(level === "out" ? "statusBar.groupExhausted" : "statusBar.groupLow", {
+                      group: `${getBackendShortLabel(backend)} ${group.name}`,
+                      summary: group.summary,
+                      countdown: left ?? "…",
+                    })}
+                  </span>
+                );
               })}
             </span>
           ) : visibleStatuses.every((s) => !s.installed) ? (

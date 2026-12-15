@@ -544,6 +544,11 @@ export const DispatchModal: React.FC = () => {
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   </div>
+                  {pr.independentReview && (
+                    <p className="text-[10px] text-emerald-300/90">
+                      {t("dispatch.independentReview", { review: pr.independentReview })}
+                    </p>
+                  )}
                   {pr.blockers.length > 0 && (
                     <ul className="list-disc pl-4 text-[10px] text-amber-200/80">
                       {pr.blockers.map((b) => (

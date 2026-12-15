@@ -4,6 +4,8 @@
 
 Built with **Tauri 2 (Rust)**, **React**, **TypeScript**, **Tailwind CSS**, and **SQLite**, AgentDesk gives you an OpenBot-style multi-agent workflow (agents, shared channels, `@mention` delegation, per-call approval gates, activity logs, workspace memory, skills/MCP management, and capped scheduled tasks) while staying strictly within Anthropic's and Google's terms of service — with **zero** external messaging or notification bots.
 
+> **Agents:** read [`docs/AGENTDESK_GUIDE.md`](docs/AGENTDESK_GUIDE.md) for every feature, how to use it, the MCP tools and the rules you run under.
+
 ---
 
 ## Table of Contents

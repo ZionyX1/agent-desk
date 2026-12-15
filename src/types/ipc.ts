@@ -20,6 +20,7 @@ export const TAURI_EVENTS = {
   INBOX_UPDATED: "agentdesk://inbox-updated",
   SCHEDULES_UPDATED: "agentdesk://schedules-updated",
   PROJECTS_UPDATED: "agentdesk://projects-updated",
+  AGENTS_UPDATED: "agentdesk://agents-updated",
 } as const;
 
 // ============================================================================
@@ -400,12 +401,25 @@ export interface BackendStatus {
   error: string | null;
 }
 
+export interface QuotaGroup {
+  /** e.g. "Gemini", "Claude and GPT" */
+  name: string;
+  /** e.g. "5h: 100% · weekly: 0%" */
+  summary: string;
+  remainingFraction: number | null;
+  resetAt: string | null;
+  isExhausted: boolean;
+}
+
 export interface BackendQuota {
   backend: BackendKind;
   summary: string;
   remainingFraction: number | null;
   resetAt: string | null;
+  /** True only when every model group is exhausted. */
   isExhausted: boolean;
+  /** Per model-group quota (agy); empty when the CLI reports one pool. */
+  groups?: QuotaGroup[];
 }
 
 export interface ComplianceStatus {
@@ -439,6 +453,8 @@ export interface AppSettings {
   apiKeyAdapterEnabled: boolean;
   /** Seconds a CLI turn may stay silent before it is stopped as hung (60–3600). */
   streamIdleTimeoutSecs: number;
+  /** App-wide Automated mode: auto-approve tools, handoffs and Team Lead plans (guards stay on). */
+  automatedMode: boolean;
 }
 
 // ============================================================================
@@ -780,6 +796,10 @@ export interface PullRequestInfo {
   needsHumanReview: boolean;
   readyToMerge: boolean;
   blockers: string[];
+  /** Head commit of the PR branch. */
+  headSha?: string;
+  /** Lane K: "<reviewer> approved @<sha7>" once an independent review approved this head. */
+  independentReview?: string | null;
 }
 
 export interface AgentUsageRow {

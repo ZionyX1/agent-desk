@@ -103,6 +103,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   },
   apiKeyAdapterEnabled: false,
   streamIdleTimeoutSecs: 300,
+  automatedMode: false,
 };
 
 const DEFAULT_COMPLIANCE: ComplianceStatus = {
@@ -269,6 +270,8 @@ interface AppStoreValue {
 
   refreshBackendStatus: (backend: BackendKind) => Promise<void>;
   refreshAllBackends: () => Promise<void>;
+  /** Re-reads 5h/weekly quota for all backends without re-detecting CLIs. */
+  refreshBackendQuotas: () => Promise<void>;
   openBackendLogin: (backend: BackendKind) => Promise<void>;
   listBackendModels: (backend: BackendKind) => Promise<string[]>;
 
@@ -1056,6 +1059,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
           }),
           listenEvent(TAURI_EVENTS.PROJECTS_UPDATED, (nextProjects) => {
             setProjects(nextProjects);
+          }),
+          listenEvent(TAURI_EVENTS.AGENTS_UPDATED, (nextAgents) => {
+            setAgents(nextAgents);
           }),
         ]);
 
@@ -2202,6 +2208,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [reportError]);
 
+  const refreshBackendQuotas = useCallback(async () => {
+    // Background hover refresh: keep the last known quotas if the call fails.
+    const quotas = await invokeCommand(TAURI_COMMANDS.GET_BACKEND_QUOTAS).catch(
+      () => null,
+    );
+    if (quotas) setBackendQuotas(quotas);
+  }, []);
+
   const openBackendLogin = useCallback(
     async (backend: BackendKind) => {
       try {
@@ -2640,6 +2654,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     respondApproval,
     refreshBackendStatus,
     refreshAllBackends,
+    refreshBackendQuotas,
     openBackendLogin,
     listBackendModels,
     loadAgentMemory,

@@ -426,6 +426,11 @@ export const AgentWizardModal: React.FC = () => {
                   );
                 })}
               </div>
+              {editingAgent && backend !== editingAgent.backend && (
+                <p className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                  {t("switchBackend.editWarning")}
+                </p>
+              )}
             </div>
 
             {/* Model + Workspace Folder */}

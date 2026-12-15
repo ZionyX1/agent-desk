@@ -103,6 +103,17 @@ pub fn set_stream_idle_timeout_secs(secs: u32) {
     );
 }
 
+static AUTOMATED_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// App-wide Automated mode (Settings): treats every agent as autonomous in the Approval Gate.
+pub fn automated_mode() -> bool {
+    AUTOMATED_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_automated_mode(on: bool) {
+    AUTOMATED_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Terminates the whole process tree rooted at `pid` on Windows.
 ///
 /// `Child::kill` only ends the direct child. On Windows the CLIs are often launched through

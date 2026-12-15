@@ -12,7 +12,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
-use crate::models::{AgentToolConfig, MessageAttachment, ToolCategory, UsageInfo};
+use crate::models::{
+    AgentToolConfig, BackendKind, BackendQuota, MessageAttachment, ToolCategory, UsageInfo,
+};
 
 // ============================================================================
 // Version & Auth Status Parsers
@@ -453,6 +455,8 @@ pub enum ClaudeStreamFrame {
         resets_at_iso: Option<String>,
         rate_limit_type: Option<String>,
         is_rejected: bool,
+        /// Per-window usage from `unifiedWindows` (e.g. `five_hour`, `seven_day`).
+        windows: Vec<ClaudeUsageWindow>,
     },
     Result(ClaudeTurnResult),
     Unknown {
@@ -860,14 +864,25 @@ fn parse_rate_limit_frame(val: &JsonValue) -> ClaudeStreamFrame {
 
     let mut resets_at = info.get("resetsAt").and_then(|v| v.as_i64());
     let mut any_window_rejected = false;
+    let mut usage_windows = Vec::new();
 
     if let Some(windows) = info.get("unifiedWindows").and_then(|v| v.as_object()) {
-        for (_name, win) in windows {
-            if win.get("status").and_then(|v| v.as_str()) == Some("rejected") {
+        for (name, win) in windows {
+            let rejected = win.get("status").and_then(|v| v.as_str()) == Some("rejected");
+            let win_resets_at = win.get("resetsAt").and_then(|v| v.as_i64());
+            if rejected {
                 any_window_rejected = true;
                 if resets_at.is_none() {
-                    resets_at = win.get("resetsAt").and_then(|v| v.as_i64());
+                    resets_at = win_resets_at;
                 }
+            }
+            if let Some(utilization) = win.get("utilization").and_then(|v| v.as_f64()) {
+                usage_windows.push(ClaudeUsageWindow {
+                    name: name.clone(),
+                    utilization: utilization.clamp(0.0, 1.0),
+                    resets_at: win_resets_at,
+                    rejected,
+                });
             }
         }
     }
@@ -881,7 +896,67 @@ fn parse_rate_limit_frame(val: &JsonValue) -> ClaudeStreamFrame {
         resets_at_iso,
         rate_limit_type,
         is_rejected,
+        windows: usage_windows,
     }
+}
+
+/// One subscription usage window reported by Claude Code `rate_limit_event` frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeUsageWindow {
+    pub name: String,
+    /// Fraction used, 0.0..=1.0.
+    pub utilization: f64,
+    pub resets_at: Option<i64>,
+    pub rejected: bool,
+}
+
+/// Builds a quota summary (same `5h: N% · weekly: N%` remaining format as agy) from the
+/// last seen usage windows. A window whose reset time has passed counts as fully remaining.
+pub fn claude_quota_from_windows(windows: &[ClaudeUsageWindow], now_epoch: i64) -> Option<BackendQuota> {
+    if windows.is_empty() {
+        return None;
+    }
+    let mut live: Vec<(String, f64, Option<i64>, bool)> = windows
+        .iter()
+        .map(|w| {
+            let expired = w.resets_at.is_some_and(|r| r <= now_epoch);
+            let remaining = if expired { 1.0 } else { 1.0 - w.utilization };
+            let label = match w.name.as_str() {
+                "five_hour" => "5h".to_string(),
+                "seven_day" => "weekly".to_string(),
+                other => other.to_string(),
+            };
+            (label, remaining, w.resets_at.filter(|_| !expired), w.rejected && !expired)
+        })
+        .collect();
+    let rank = |label: &str| match label {
+        "5h" => 0,
+        "weekly" => 1,
+        _ => 2,
+    };
+    live.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0)));
+
+    let summary = live
+        .iter()
+        .map(|(label, rem, _, _)| format!("{}: {}%", label, (rem * 100.0).round() as u32))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let is_exhausted = live.iter().any(|(_, rem, _, rejected)| *rejected || *rem <= 1e-6);
+    let reset_at = live
+        .iter()
+        .filter(|(_, rem, _, rejected)| !is_exhausted || *rejected || *rem <= 1e-6)
+        .filter_map(|(_, _, reset, _)| *reset)
+        .min()
+        .and_then(epoch_seconds_to_iso);
+
+    Some(BackendQuota {
+        backend: BackendKind::ClaudeCode,
+        summary,
+        remaining_fraction: live.iter().map(|(_, rem, _, _)| *rem).reduce(f64::min),
+        reset_at,
+        is_exhausted,
+        groups: Vec::new(),
+    })
 }
 
 fn parse_result_frame(val: &JsonValue) -> ClaudeStreamFrame {
@@ -1395,6 +1470,7 @@ mod tests {
                 resets_at_iso,
                 rate_limit_type,
                 is_rejected,
+                ..
             } => {
                 assert_eq!(status, "rejected");
                 assert!(is_rejected);
@@ -1412,6 +1488,28 @@ mod tests {
             }
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    #[test]
+    fn rate_limit_event_windows_build_5h_and_weekly_quota() {
+        // Real frame shape captured from Claude Code stream-json (Dec 2026).
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797249600,"rateLimitType":"five_hour","unifiedWindows":{"seven_day":{"utilization":0.23,"resetsAt":1797814800,"status":"allowed"},"five_hour":{"utilization":0.5,"resetsAt":1797249600,"status":"allowed"}}}}"#;
+        let windows = match parse_stream_line(line).unwrap().unwrap() {
+            ClaudeStreamFrame::RateLimitEvent { windows, .. } => windows,
+            other => panic!("unexpected: {:?}", other),
+        };
+        assert_eq!(windows.len(), 2);
+
+        let q = claude_quota_from_windows(&windows, 1797240000).unwrap();
+        assert_eq!(q.summary, "5h: 50% · weekly: 77%");
+        assert!(!q.is_exhausted);
+        assert_eq!(q.remaining_fraction, Some(0.5));
+
+        // After the 5h window resets, it shows as full again.
+        let q = claude_quota_from_windows(&windows, 1797250000).unwrap();
+        assert_eq!(q.summary, "5h: 100% · weekly: 77%");
+
+        assert!(claude_quota_from_windows(&[], 0).is_none());
     }
 
     #[test]

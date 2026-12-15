@@ -3,6 +3,7 @@
 //! a git worktree manager (one task = one branch = one worktree).
 
 pub mod github;
+pub mod review_guard;
 pub mod summary;
 pub mod tasks;
 pub mod worktree;

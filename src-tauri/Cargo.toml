@@ -27,6 +27,7 @@ tracing = "0.1"
 dirs = "5"
 regex = "1"
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
 [dev-dependencies]
 tempfile = "3"

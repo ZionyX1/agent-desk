@@ -460,6 +460,14 @@ async fn launch_turn_with_permit(
 
     // 4. Determine resume/fork flags and spawn child turn on backend adapter.
     let fork_session = should_fork_session(&state, &thread).await;
+    let user_prompt = if thread.cli_session_id.is_none() {
+        match state.db.list_messages_by_thread(&thread.id) {
+            Ok(history) => with_backend_switch_context(&history, &agent, &user_prompt),
+            Err(_) => user_prompt,
+        }
+    } else {
+        user_prompt
+    };
     let request = TurnRequest {
         thread_id: thread.id.clone(),
         agent: agent.clone(),
@@ -1230,8 +1238,9 @@ async fn run_channel_orchestration(
 
         // 1. Agent-to-agent handoff gate (manual approval or max_delegation_depth guard).
         if let Some((from_id, from_name)) = &item.from_agent {
+            // Automated mode skips the manual-approval toggle; the depth guard still applies.
             if let Some(reason) = compliance::check_handoff_gate(
-                channel.require_handoff_approval,
+                channel.require_handoff_approval && !settings.automated_mode,
                 item.hop_depth,
                 settings.max_delegation_depth,
             ) {
@@ -1527,7 +1536,9 @@ async fn run_channel_orchestration(
                         ) {
                             match plan_result {
                                 Ok(validated) => {
-                                    if !project.require_team_plan_approval {
+                                    if !project.require_team_plan_approval
+                                        || settings.automated_mode
+                                    {
                                         match apply_team_plan_agents(&state, &project, &validated)
                                             .await
                                         {
@@ -1806,11 +1817,101 @@ fn create_agent_core(state: &AppState, input: CreateAgentInput) -> Result<Agent,
     state.db.create_agent(input).map_err(|e| e.to_string())
 }
 
-fn update_agent_core(state: &AppState, input: UpdateAgentInput) -> Result<Agent, String> {
+fn update_agent_core(state: &AppState, mut input: UpdateAgentInput) -> Result<Agent, String> {
     if let Some(ws) = input.workspace_path.as_deref() {
         validate_existing_agent_workspace(ws)?;
     }
-    state.db.update_agent(input).map_err(|e| e.to_string())
+    let existing = state.db.get_agent(&input.id).map_err(|e| e.to_string())?;
+    let switching = input.backend.is_some_and(|b| b != existing.backend);
+    if switching {
+        let threads = state
+            .db
+            .list_threads(Some(&existing.id))
+            .map_err(|e| e.to_string())?;
+        if threads.iter().any(|t| t.is_running) {
+            return Err(format!(
+                "`{}` is running a turn. Stop it before switching backend.",
+                existing.name
+            ));
+        }
+        // A model id from the old CLI is meaningless on the new one: fall back to its default.
+        if input.model.is_none() {
+            input.model = Some(String::new());
+        }
+    }
+    let updated = state.db.update_agent(input).map_err(|e| e.to_string())?;
+    if switching {
+        state
+            .db
+            .clear_agent_cli_sessions(&updated.id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(updated)
+}
+
+const CARRY_MAX_MESSAGES: usize = 20;
+const CARRY_MAX_CHARS_PER_MESSAGE: usize = 1_500;
+const CARRY_MAX_TOTAL_CHARS: usize = 12_000;
+
+/// After an agent moves to another backend its old CLI session is gone. When the thread has no
+/// session yet and holds replies from a different backend, prefix the prompt with the recent
+/// conversation (oldest first, capped) so the new backend can continue the work.
+fn with_backend_switch_context(history: &[Message], agent: &Agent, prompt: &str) -> String {
+    let previous_backend = history.iter().rev().find_map(|m| match (m.role, m.backend) {
+        (MessageRole::Assistant, Some(b)) if b != agent.backend => Some(b),
+        _ => None,
+    });
+    let Some(previous_backend) = previous_backend else {
+        return prompt.to_string();
+    };
+
+    let mut msgs: Vec<&Message> = history
+        .iter()
+        .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+        .filter(|m| !m.is_error && !m.content.trim().is_empty())
+        .collect();
+    // The current prompt is already stored as the last user message.
+    if msgs
+        .last()
+        .is_some_and(|m| m.role == MessageRole::User && m.content.trim() == prompt.trim())
+    {
+        msgs.pop();
+    }
+    if msgs.is_empty() {
+        return prompt.to_string();
+    }
+    let start = msgs.len().saturating_sub(CARRY_MAX_MESSAGES);
+    let mut lines: Vec<String> = msgs[start..]
+        .iter()
+        .map(|m| {
+            let who = match m.role {
+                MessageRole::User => "User".to_string(),
+                _ => format!(
+                    "Assistant ({})",
+                    m.backend
+                        .map(crate::backends::backend_display_name)
+                        .unwrap_or("unknown backend")
+                ),
+            };
+            format!("{who}: {}", truncate_str(m.content.trim(), CARRY_MAX_CHARS_PER_MESSAGE))
+        })
+        .collect();
+    // Keep the newest messages when the whole block is too long.
+    while lines.len() > 1
+        && lines.iter().map(|l| l.chars().count() + 2).sum::<usize>() > CARRY_MAX_TOTAL_CHARS
+    {
+        lines.remove(0);
+    }
+
+    format!(
+        "[AgentDesk] This conversation was running on {from}; it now continues on {to}. \
+The previous session is not available here, so these are the most recent messages (oldest first). \
+Use them as context; the files in the workspace are unchanged.\n\
+--- Previous conversation ---\n{body}\n--- End of previous conversation ---\n\n{prompt}",
+        from = crate::backends::backend_display_name(previous_backend),
+        to = crate::backends::backend_display_name(agent.backend),
+        body = lines.join("\n\n"),
+    )
 }
 
 #[tauri::command]
@@ -1833,10 +1934,38 @@ pub async fn create_agent(
 
 #[tauri::command]
 pub async fn update_agent(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: UpdateAgentInput,
 ) -> Result<Agent, String> {
-    update_agent_core(state.inner(), input)
+    let before = state.db.get_agent(&input.id).ok().map(|a| a.backend);
+    let updated = update_agent_core(state.inner(), input)?;
+    if let Some(from) = before.filter(|b| *b != updated.backend) {
+        record_activity(
+            &app,
+            state.inner(),
+            ActivityLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now_iso(),
+                kind: ActivityKind::System,
+                agent_id: Some(updated.id.clone()),
+                agent_name: Some(updated.name.clone()),
+                thread_id: None,
+                backend: Some(updated.backend),
+                summary: format!(
+                    "Switched `{}` from {} to {}. Old CLI sessions cleared; the next message in each thread carries the recent conversation.",
+                    updated.name,
+                    crate::backends::backend_display_name(from),
+                    crate::backends::backend_display_name(updated.backend)
+                ),
+                detail: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+            },
+        );
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -4744,6 +4873,71 @@ async fn plan_dispatch_wave_core(repo: &Path) -> Result<crate::orchestration::Wa
     Ok(crate::orchestration::plan_wave(&tasks, &board, &wt_ids, &leases, &date))
 }
 
+fn task_lanes(repo: &Path) -> HashMap<String, String> {
+    crate::orchestration::load_repo_tasks(repo)
+        .map(|(tasks, _)| tasks.into_iter().map(|t| (t.id, t.lane)).collect())
+        .unwrap_or_default()
+}
+
+/// Verdicts from `request_review` threads of PR `number` at its current head commit.
+fn review_records_for(
+    state: &AppState,
+    number: u64,
+    head_sha: &str,
+) -> Vec<crate::orchestration::review_guard::ReviewRecord> {
+    use crate::orchestration::review_guard as rg;
+    let Ok(threads) = state.db.list_threads(None) else {
+        return Vec::new();
+    };
+    threads
+        .into_iter()
+        .filter(|t| rg::is_review_thread_for(&t.title, number, head_sha))
+        .filter_map(|t| {
+            let reviewer = state.db.get_agent(t.agent_id.as_deref()?).ok()?;
+            let msgs = state.db.list_messages_by_thread(&t.id).ok()?;
+            let (verdict, at) = msgs
+                .iter()
+                .rev()
+                .filter(|m| m.role == MessageRole::Assistant && !m.is_error)
+                .find_map(|m| rg::parse_verdict(&m.content).map(|v| (v, m.created_at.clone())))?;
+            let reviewer_branch = rg::checkout_branch(Path::new(&reviewer.workspace_path));
+            Some(rg::ReviewRecord { reviewer, reviewer_branch, verdict, at })
+        })
+        .collect()
+}
+
+/// Lane K (contracts, written by Claude) PRs merge only after an independent approved review of
+/// the current head. Adds a blocker or the approval note to `pr`.
+fn apply_lane_k_review_gate(
+    state: &AppState,
+    lanes: &HashMap<String, String>,
+    pr: &mut crate::orchestration::github::PullRequestInfo,
+) {
+    use crate::orchestration::review_guard as rg;
+    let is_lane_k = pr
+        .task_id
+        .as_ref()
+        .and_then(|t| lanes.get(t))
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case("K"));
+    if !is_lane_k {
+        return;
+    }
+    let records = review_records_for(state, pr.number, &pr.head_sha);
+    match rg::independent_approval(&records, pr.task_id.as_deref(), &pr.branch) {
+        Ok(r) => {
+            pr.independent_review = Some(format!(
+                "{} approved @{}",
+                r.reviewer.name,
+                rg::short_sha(&pr.head_sha)
+            ));
+        }
+        Err(e) => {
+            pr.blockers.push(format!("lane K: {e}"));
+            pr.ready_to_merge = false;
+        }
+    }
+}
+
 fn task_review_tiers(repo: &Path) -> HashMap<String, String> {
     crate::orchestration::load_repo_tasks(repo)
         .map(|(tasks, _)| tasks.into_iter().map(|t| (t.id, t.review_tier)).collect())
@@ -4915,11 +5109,17 @@ pub async fn release_studio_slot(repo_path: String, task_id: String) -> Result<b
 
 #[tauri::command]
 pub async fn list_pull_requests(
+    state: State<'_, AppState>,
     repo_path: String,
 ) -> Result<Vec<crate::orchestration::github::PullRequestInfo>, String> {
     let repo = validated_repo_path(&repo_path)?;
     let tiers = task_review_tiers(&repo);
-    crate::orchestration::github::list_pull_requests(&repo, &tiers).await
+    let lanes = task_lanes(&repo);
+    let mut prs = crate::orchestration::github::list_pull_requests(&repo, &tiers).await?;
+    for pr in &mut prs {
+        apply_lane_k_review_gate(state.inner(), &lanes, pr);
+    }
+    Ok(prs)
 }
 
 /// Human merge button: one PR at a time, CI green and conflict-free, and an explicit
@@ -4934,9 +5134,20 @@ pub async fn merge_pull_request(
 ) -> Result<crate::orchestration::github::PullRequestInfo, String> {
     let repo = validated_repo_path(&repo_path)?;
     let tiers = task_review_tiers(&repo);
-    let pr =
-        crate::orchestration::github::merge_pull_request(&repo, number, human_confirmed, &tiers)
-            .await?;
+    // Re-check now: lane K needs an independent approved review of this exact head commit.
+    let mut current = crate::orchestration::github::view_pull_request(&repo, number, &tiers).await?;
+    apply_lane_k_review_gate(state.inner(), &task_lanes(&repo), &mut current);
+    if let Some(b) = current.blockers.iter().find(|b| b.starts_with("lane K:")) {
+        return Err(format!("PR #{number} cannot be merged: {b}"));
+    }
+    let pr = crate::orchestration::github::merge_pull_request(
+        &repo,
+        number,
+        human_confirmed,
+        &tiers,
+        Some(&current.head_sha),
+    )
+    .await?;
     record_activity(
         &app,
         &state,
@@ -6358,5 +6569,81 @@ Here is the team plan:
         assert!(deleted_none.is_empty());
         assert!(state.db.get_agent(&shared_other_channel.id).is_ok());
         assert!(state.db.get_agent(&project_lead).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod backend_switch_tests {
+    use super::*;
+
+    fn msg(role: MessageRole, content: &str, backend: Option<BackendKind>) -> Message {
+        Message {
+            id: Uuid::new_v4().to_string(),
+            thread_id: "t".into(),
+            role,
+            content: content.into(),
+            thinking: None,
+            agent_id: None,
+            agent_name: None,
+            backend,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            is_error: false,
+            created_at: now_iso(),
+        }
+    }
+
+    fn agent_on(backend: BackendKind) -> Agent {
+        let mut a: Agent = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "dev", "avatar": "", "rolePrompt": "", "backend": "agy", "model": "",
+            "workspacePath": "D:/w", "memoryFilePath": "D:/w/AGENTS.md",
+            "toolConfig": {"allowFilesRead": true, "allowFilesWrite": true, "allowShell": false,
+                           "allowWeb": false, "allowMcp": false},
+            "autoApproveReadonly": true, "autonomousMode": false, "status": "idle",
+            "rateLimitResetAt": null, "createdAt": "x", "updatedAt": "x"
+        }))
+        .unwrap();
+        a.backend = backend;
+        a
+    }
+
+    #[test]
+    fn carries_recent_conversation_after_a_backend_switch() {
+        let history = vec![
+            msg(MessageRole::User, "build the hangar", None),
+            msg(MessageRole::Assistant, "done: hangar.luau", Some(BackendKind::ClaudeCode)),
+            msg(MessageRole::User, "now add doors", None),
+        ];
+        let out = with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "now add doors");
+        assert!(out.starts_with("[AgentDesk] This conversation was running on Claude Code"));
+        assert!(out.contains("User: build the hangar"));
+        assert!(out.contains("Assistant (Claude Code): done: hangar.luau"));
+        assert!(out.ends_with("\n\nnow add doors"));
+        assert_eq!(out.matches("now add doors").count(), 1, "current prompt is not repeated in the history");
+    }
+
+    #[test]
+    fn leaves_prompt_alone_when_backend_did_not_change() {
+        let history = vec![
+            msg(MessageRole::User, "hi", None),
+            msg(MessageRole::Assistant, "hello", Some(BackendKind::Agy)),
+            msg(MessageRole::User, "next", None),
+        ];
+        assert_eq!(with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "next"), "next");
+        assert_eq!(with_backend_switch_context(&[], &agent_on(BackendKind::Agy), "first"), "first");
+    }
+
+    #[test]
+    fn caps_the_carried_history_and_keeps_the_newest() {
+        let mut history = Vec::new();
+        for i in 0..60 {
+            history.push(msg(MessageRole::User, &format!("q{i} {}", "x".repeat(2_000)), None));
+            history.push(msg(MessageRole::Assistant, &format!("a{i}"), Some(BackendKind::ClaudeCode)));
+        }
+        let out = with_backend_switch_context(&history, &agent_on(BackendKind::Agy), "go");
+        assert!(out.chars().count() < CARRY_MAX_TOTAL_CHARS + 1_000);
+        assert!(out.contains("a59"));
+        assert!(!out.contains("a10"));
     }
 }
