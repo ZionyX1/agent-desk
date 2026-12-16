@@ -1246,7 +1246,7 @@ async fn stale_review_request(
 
 fn mcp_tools_lost(reply: &str) -> bool {
     regex::Regex::new(
-        r"(?i)unknown tool|mcp[^\n]{0,60}(missing|not (found|loaded|available|connected))|no `?Roblox_Studio`? mcp",
+        r"(?i)unknown tool|mcp[^\n]{0,60}(missing|not (found|loaded|available|connected))|(\bno\b|without|ไม่มี)[^\n]{0,40}mcp tools",
     )
     .map(|re| re.is_match(reply))
     .unwrap_or(false)
@@ -1265,6 +1265,8 @@ mod auto_retry_tests {
         assert!(super::mcp_tools_lost("blocked: `blender` MCP tools are missing from this session"));
         assert!(super::mcp_tools_lost("call_mcp_tool -> unknown tool: \"call_mcp_tool\""));
         assert!(!super::mcp_tools_lost("Studio playtest passed, 0 errors"));
+        assert!(super::mcp_tools_lost("เซสชันไม่มี Roblox Studio MCP tools (`list_roblox_studios`)"));
+        assert!(super::mcp_tools_lost("this session has no Roblox Studio MCP tools"));
         assert!(super::turn_delivered("Reviewed PR #12 at abcdef1\nVERDICT: approved"));
         assert!(super::turn_delivered("@\"Mech Game Lead\" PR #85 at 6dc83f8"));
         assert!(!super::turn_delivered("Step 6: I will write the review body"));
