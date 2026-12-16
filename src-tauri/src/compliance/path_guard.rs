@@ -658,6 +658,12 @@ pub fn extract_tool_paths(input_json: &JsonValue) -> Vec<String> {
     out
 }
 
+/// A real path never holds a newline or a double quote (both invalid in Windows names);
+/// such a value is code under a path-like key (e.g. an edit chunk's `Target`), not a path.
+fn looks_like_code(s: &str) -> bool {
+    s.contains('\n') || s.contains('"')
+}
+
 fn collect_paths_recursive(value: &JsonValue, out: &mut Vec<String>) {
     match value {
         JsonValue::Object(map) => {
@@ -668,13 +674,13 @@ fn collect_paths_recursive(value: &JsonValue, out: &mut Vec<String>) {
                 }
                 if PATH_INPUT_KEYS.contains(&k_lower.as_str()) {
                     match v {
-                        JsonValue::String(s) if !s.trim().is_empty() => {
+                        JsonValue::String(s) if !s.trim().is_empty() && !looks_like_code(s) => {
                             out.push(s.trim().to_string());
                         }
                         JsonValue::Array(arr) => {
                             for item in arr {
                                 if let Some(s) = item.as_str() {
-                                    if !s.trim().is_empty() {
+                                    if !s.trim().is_empty() && !looks_like_code(s) {
                                         out.push(s.trim().to_string());
                                     }
                                 }
@@ -1297,6 +1303,12 @@ mod tests {
             }]
         });
         assert!(check_tool_input_compliance(ws.path(), "edit_file", &input).is_ok());
+        // Same code under a path key in another chunk shape (agy multi-replace) is not a path.
+        let chunk = json!({
+            "TargetFile": file.to_string_lossy(),
+            "Chunks": [{ "Target": "local A = require(\"../../src/a\")\nlocal B = require(\"../../src/b\")" }]
+        });
+        assert!(check_tool_input_compliance(ws.path(), "edit_file", &chunk).is_ok());
         // A real traversal in a path argument is still blocked.
         let bad = json!({ "path": "../outside.txt" });
         assert!(check_tool_input_compliance(ws.path(), "edit_file", &bad).is_err());
