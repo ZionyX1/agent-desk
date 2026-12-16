@@ -170,8 +170,26 @@ pub fn message_reviews_pr(content: &str, number: u64, head_sha: &str) -> bool {
     if head_sha.is_empty() {
         return false;
     }
+    // A "Reviewed PR #N at <sha>" header names the reviewed PR exactly; other PRs mentioned as
+    // context in the same message must not count (a #51 approval that mentioned #62 once
+    // auto-merged #62).
+    let header = Regex::new(r"(?i)\bReviewed\s+PR\s*#(\d+)\s+at\s+`?([0-9a-f]{7,40})").expect("valid regex");
+    let headers: Vec<(u64, String)> = header
+        .captures_iter(content)
+        .filter_map(|c| Some((c[1].parse().ok()?, c[2].to_ascii_lowercase())))
+        .collect();
+    let head = head_sha.to_ascii_lowercase();
+    if !headers.is_empty() {
+        return headers
+            .iter()
+            .any(|(n, sha)| *n == number && (head.starts_with(sha.as_str()) || sha.starts_with(&head)));
+    }
+    // No header: only a message about this single PR counts.
+    let any_pr = Regex::new(r"(?i)\bPR\s*#(\d+)\b").expect("valid regex");
+    let mut prs = any_pr.captures_iter(content).filter_map(|c| c[1].parse::<u64>().ok());
+    let only_this = prs.all(|n| n == number);
     let pr_re = Regex::new(&format!(r"(?i)\bPR\s*#{number}\b")).expect("valid regex");
-    pr_re.is_match(content) && content.contains(short_sha(head_sha))
+    only_this && pr_re.is_match(content) && content.contains(short_sha(head_sha))
 }
 
 #[derive(Debug)]
@@ -352,6 +370,13 @@ mod tests {
         assert!(!message_reviews_pr("Reviewed PR #12\nVERDICT: approved", 12, "abcdef1234"), "head missing");
         assert!(!message_reviews_pr("Reviewed PR #120 at abcdef1", 12, "abcdef1234"));
         assert!(!message_reviews_pr("Reviewed PR #12 at abcdef1", 12, ""));
+        // A review of #51 that mentions #62 (and its sha) as context is not a review of #62.
+        let other = "Reviewed PR #51 at c325ed5\nNote: PR #62 (`5221307`) opened meanwhile.\nVERDICT: approved";
+        assert!(!message_reviews_pr(other, 62, "5221307aaaa"));
+        assert!(message_reviews_pr(other, 51, "c325ed5bbbb"));
+        // Without a header, a message mentioning several PRs counts for none of them.
+        assert!(!message_reviews_pr("PR #62 at 5221307 and PR #51 look fine\nVERDICT: approved", 62, "5221307aaaa"));
+        assert!(message_reviews_pr("PR #62 at 5221307 looks fine\nVERDICT: approved", 62, "5221307aaaa"));
     }
 
     #[test]

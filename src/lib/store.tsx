@@ -149,6 +149,8 @@ interface AppStoreValue {
   selectedThread: Thread | null;
 
   messagesByThread: Record<string, Message[]>;
+  hasOlderByThread: Record<string, boolean>;
+  loadOlderMessages: (threadId: string) => Promise<void>;
   streamingByThread: Record<string, StreamingDraft>;
   pendingApprovals: ToolApprovalRequest[];
   pendingHandoffs: ChannelHandoffRequest[];
@@ -307,6 +309,8 @@ interface AppStoreValue {
 
 const AppStoreContext = createContext<AppStoreValue | null>(null);
 
+const MESSAGE_PAGE_SIZE = 60;
+
 export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
@@ -339,6 +343,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
   const [messagesByThread, setMessagesByThread] = useState<
     Record<string, Message[]>
   >({});
+  const messagesByThreadRef = useRef(messagesByThread);
+  messagesByThreadRef.current = messagesByThread;
+  const [hasOlderByThread, setHasOlderByThread] = useState<Record<string, boolean>>({});
   const [streamingByThread, setStreamingByThread] = useState<
     Record<string, StreamingDraft>
   >({});
@@ -507,17 +514,46 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const t = useMemo(() => createTranslator(settings.locale), [settings.locale]);
 
+  // Threads load lazily: the newest page first, older pages only when the user asks for them.
   const loadThreadMessages = useCallback(
     async (threadId: string): Promise<boolean> => {
       try {
         const msgs = await invokeCommand(TAURI_COMMANDS.GET_THREAD_MESSAGES, {
           threadId,
+          limit: MESSAGE_PAGE_SIZE,
         });
         setMessagesByThread((prev) => ({ ...prev, [threadId]: msgs }));
+        setHasOlderByThread((prev) => ({ ...prev, [threadId]: msgs.length >= MESSAGE_PAGE_SIZE }));
         return true;
       } catch (err) {
         reportError(err, { threadId });
         return false;
+      }
+    },
+    [reportError],
+  );
+
+  const loadOlderMessages = useCallback(
+    async (threadId: string): Promise<void> => {
+      const oldest = messagesByThreadRef.current[threadId]?.[0];
+      if (!oldest) return;
+      try {
+        const older = await invokeCommand(TAURI_COMMANDS.GET_THREAD_MESSAGES, {
+          threadId,
+          limit: MESSAGE_PAGE_SIZE,
+          beforeId: oldest.id,
+        });
+        setMessagesByThread((prev) => {
+          const current = prev[threadId] ?? [];
+          const known = new Set(current.map((m) => m.id));
+          return { ...prev, [threadId]: [...older.filter((m) => !known.has(m.id)), ...current] };
+        });
+        setHasOlderByThread((prev) => ({
+          ...prev,
+          [threadId]: older.length >= MESSAGE_PAGE_SIZE,
+        }));
+      } catch (err) {
+        reportError(err, { threadId });
       }
     },
     [reportError],
@@ -693,12 +729,16 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
             setSelectedThreadId(firstThread.id);
             const msgs = await invokeCommand(
               TAURI_COMMANDS.GET_THREAD_MESSAGES,
-              { threadId: firstThread.id },
+              { threadId: firstThread.id, limit: MESSAGE_PAGE_SIZE },
             );
             if (!cancelled) {
               setMessagesByThread((prev) => ({
                 ...prev,
                 [firstThread.id]: msgs,
+              }));
+              setHasOlderByThread((prev) => ({
+                ...prev,
+                [firstThread.id]: msgs.length >= MESSAGE_PAGE_SIZE,
               }));
             }
           }
@@ -2584,6 +2624,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     selectedThreadId,
     selectedThread,
     messagesByThread,
+    hasOlderByThread,
+    loadOlderMessages,
     streamingByThread,
     pendingApprovals,
     pendingHandoffs,

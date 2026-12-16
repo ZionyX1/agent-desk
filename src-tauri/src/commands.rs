@@ -913,6 +913,8 @@ async fn pump_turn_events(
                             "isError": saved.is_error,
                             "toolCalls": saved.tool_calls.len(),
                             "durationMs": usage.as_ref().and_then(|u| u.duration_ms),
+                            "cacheReadTokens": usage.as_ref().and_then(|u| u.cache_read_tokens),
+                            "cacheWriteTokens": usage.as_ref().and_then(|u| u.cache_write_tokens),
                         })),
                         input_tokens: usage.as_ref().map(|u| u.input_tokens),
                         output_tokens: usage.as_ref().map(|u| u.output_tokens),
@@ -1189,6 +1191,120 @@ fn resolve_initial_channel_targets(content: &str, members: &[Agent]) -> Vec<Agen
     targets
 }
 
+/// Handoff hops allowed per chain in Automated mode (no confirmation dialogs there).
+const AUTOMATED_MAX_HOPS: u32 = 30;
+
+/// Marks an AgentDesk-generated retry so a retry never triggers another retry.
+const AUTO_RETRY_MARK: &str = "[AgentDesk auto-retry]";
+
+/// True when `content` @mentions `agent` (plain or quoted handle).
+fn mentions_agent(content: &str, agent: &Agent) -> bool {
+    content.contains(&format!("@{}", agent.name)) || content.contains(&format!("@\"{}\"", agent.name))
+}
+
+/// A queued "Review PR #N at <sha>" for `agent` that is already settled: the PR is merged or
+/// closed, or this agent already posted a verdict at that head. Stale queue items otherwise make
+/// reviewers redo finished reviews (a large share of the quota in long automated runs).
+async fn stale_review_request(
+    state: &AppState,
+    repo: &str,
+    channel_thread_id: &str,
+    delta_messages: &[Message],
+    agent: &Agent,
+) -> Option<String> {
+    let latest = delta_messages
+        .iter()
+        .rev()
+        .find(|m| m.agent_id.as_deref() != Some(agent.id.as_str()) && mentions_agent(&m.content, agent))?;
+    let re = regex::Regex::new(r"(?i)Review\s+PR\s*#(\d+)\s+at\s+`?([0-9a-f]{7,40})").ok()?;
+    let caps = re.captures(&latest.content)?;
+    let number: u64 = caps[1].parse().ok()?;
+    let sha7: String = caps[2].chars().take(7).collect::<String>().to_ascii_lowercase();
+    let header = format!("reviewed pr #{number} at {sha7}");
+    let already = state
+        .db
+        .list_messages_by_thread(channel_thread_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|m| {
+            m.agent_id.as_deref() == Some(agent.id.as_str())
+                && m.content.to_ascii_lowercase().contains(&header)
+                && m.content.contains("VERDICT:")
+        });
+    if already {
+        return Some(format!("already posted a verdict for PR #{number} at {sha7}"));
+    }
+    if !repo.is_empty() {
+        if let Some(pr_state) = crate::orchestration::github::pr_state(Path::new(repo), number).await {
+            if pr_state != "OPEN" {
+                return Some(format!("PR #{number} is {}", pr_state.to_ascii_lowercase()));
+            }
+        }
+    }
+    None
+}
+
+fn mcp_tools_lost(reply: &str) -> bool {
+    regex::Regex::new(
+        r"(?i)unknown tool|mcp[^\n]{0,60}(missing|not (found|loaded|available|connected))|no `?Roblox_Studio`? mcp",
+    )
+    .map(|re| re.is_match(reply))
+    .unwrap_or(false)
+}
+
+fn turn_delivered(reply: &str) -> bool {
+    regex::Regex::new(r"(?i)VERDICT:|PR\s*#\d+\s+at\s+`?[0-9a-f]{7}")
+        .map(|re| re.is_match(reply))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod auto_retry_tests {
+    #[test]
+    fn detectors() {
+        assert!(super::mcp_tools_lost("blocked: `blender` MCP tools are missing from this session"));
+        assert!(super::mcp_tools_lost("call_mcp_tool -> unknown tool: \"call_mcp_tool\""));
+        assert!(!super::mcp_tools_lost("Studio playtest passed, 0 errors"));
+        assert!(super::turn_delivered("Reviewed PR #12 at abcdef1\nVERDICT: approved"));
+        assert!(super::turn_delivered("@\"Mech Game Lead\" PR #85 at 6dc83f8"));
+        assert!(!super::turn_delivered("Step 6: I will write the review body"));
+    }
+}
+
+/// Why a finished turn should be retried once in a fresh state, if at all: the agent's CLI session
+/// lost its MCP tools (an agy-internal restart), or one of its tool calls was blocked by the
+/// compliance guard (agy then ends the turn instead of continuing).
+fn auto_retry_reason(state: &AppState, agent: &Agent, reply: &str, turn_started: &str) -> Option<(bool, String)> {
+    if agent.tool_config.allow_mcp && mcp_tools_lost(reply) {
+        return Some((
+            true,
+            "your previous session lost its MCP tools; AgentDesk started a fresh session. Continue your task from where it stopped and finish it in this turn.".to_string(),
+        ));
+    }
+    // A turn that still delivered (a verdict or a PR) needs no retry even if a call was refused.
+    if turn_delivered(reply) {
+        return None;
+    }
+    let blocked = state
+        .db
+        .query_activity_log(&ActivityFilter {
+            agent_id: Some(agent.id.clone()),
+            search: Some("Compliance blocked".to_string()),
+            limit: Some(3),
+            ..Default::default()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| e.timestamp.as_str() >= turn_started)?;
+    Some((
+        false,
+        format!(
+            "one of your tool calls was refused by the AgentDesk compliance guard ({}). That refusal is final: do not repeat or work around it. Finish your task with steps the rules allow (files stay in your workspace or a mech-wt worktree, never under .gemini or credential paths); if the task cannot be done within the rules, report blocked with the reason.",
+            truncate_str(&blocked.summary, 160)
+        ),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Live channel runs that accept new messages while they run, keyed by channel thread id.
 fn channel_inboxes(
@@ -1240,7 +1356,99 @@ fn channel_work_thread(state: &AppState, channel: &Channel, agent: &Agent) -> Re
         .map_err(|e| e.to_string())
 }
 
+/// Single-step session context ceiling (~80k tokens) above which a shared-channel agent rotates
+/// to a fresh CLI session instead of paying 200k–500k context tokens on every subsequent tool step.
+const CHANNEL_SESSION_ROTATE_CONTEXT_TOKENS: u64 = 80_000;
+const ROTATION_CARRY_MESSAGES: usize = 2;
+const ROTATION_CARRY_CHARS_PER_MSG: usize = 1_200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelSessionPolicy {
+    KeepExisting,
+    FreshForReview,
+    RotateBloated,
+}
+
+fn evaluate_channel_session_policy(
+    work_history: &[Message],
+    delta_messages: &[Message],
+    target_agent: &Agent,
+) -> ChannelSessionPolicy {
+    // Reviews must always run in a fresh, unbiased session without dragging prior PR diffs along.
+    let asks_for_review = delta_messages.iter().any(|m| {
+        m.agent_id.as_deref() != Some(target_agent.id.as_str())
+            && (m.role == MessageRole::User
+                || compliance::mention::message_mentions_agent(&m.content, &target_agent.name))
+            && crate::orchestration::review_guard::looks_like_review_request(&m.content)
+    });
+    if asks_for_review {
+        return ChannelSessionPolicy::FreshForReview;
+    }
+
+    // Estimate the single-step context window from the latest completed turn in the work thread.
+    if let Some(last_turn) = work_history
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::Assistant && !m.is_error && m.usage.is_some())
+    {
+        if let Some(ref u) = last_turn.usage {
+            let steps = (last_turn.tool_calls.len() as u64).saturating_add(1);
+            let total_prompt = u
+                .input_tokens
+                .saturating_add(u.cache_read_tokens.unwrap_or(0))
+                .saturating_add(u.cache_write_tokens.unwrap_or(0));
+            if total_prompt / steps >= CHANNEL_SESSION_ROTATE_CONTEXT_TOKENS {
+                return ChannelSessionPolicy::RotateBloated;
+            }
+        }
+    }
+
+    ChannelSessionPolicy::KeepExisting
+}
+
+fn with_channel_rotation_context(work_history: &[Message], delta_prompt: &str) -> String {
+    let recent: Vec<String> = work_history
+        .iter()
+        .rev()
+        .filter(|m| m.role == MessageRole::Assistant && !m.is_error && !m.content.trim().is_empty())
+        .take(ROTATION_CARRY_MESSAGES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| format!("- {}", truncate_str(m.content.trim(), ROTATION_CARRY_CHARS_PER_MSG)))
+        .collect();
+    if recent.is_empty() {
+        return delta_prompt.to_string();
+    }
+    format!(
+        "[AgentDesk] Started a fresh CLI session to shed old tool-call context bloat. Your most recent channel replies (oldest first):\n{}\n\n{delta_prompt}",
+        recent.join("\n")
+    )
+}
+
+fn enqueue_channel_items_deduped(
+    queue: &mut VecDeque<ChannelQueueItem>,
+    incoming: impl IntoIterator<Item = ChannelQueueItem>,
+) {
+    for item in incoming {
+        if let Some(existing) = queue
+            .iter_mut()
+            .find(|q| q.target_agent.id == item.target_agent.id)
+        {
+            if item.hop_depth < existing.hop_depth {
+                existing.hop_depth = item.hop_depth;
+                existing.from_agent = item.from_agent;
+                existing.prompt_excerpt = item.prompt_excerpt;
+            }
+        } else {
+            queue.push_back(item);
+        }
+    }
+}
+
 /// Copies an agent's final reply from its work thread into the channel thread and shows it there.
+/// Tool-call payloads, raw thinking, and usage stay only on `work_thread` so SQLite never stores
+/// multi-megabyte tool outputs twice.
 fn mirror_reply_into_channel(
     app: &AppHandle,
     state: &AppState,
@@ -1251,6 +1459,9 @@ fn mirror_reply_into_channel(
     let copy = Message {
         id: Uuid::new_v4().to_string(),
         thread_id: channel_thread_id.to_string(),
+        thinking: None,
+        tool_calls: Vec::new(),
+        usage: None,
         created_at: now_iso(),
         ..work_msg.clone()
     };
@@ -1309,9 +1520,36 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
 
     // 1. Agent-to-agent handoff gate (manual approval or max_delegation_depth guard).
     if let Some((from_id, from_name)) = &item.from_agent {
-        // Automated mode skips the manual-approval toggle; the depth guard still applies.
-        if let Some(reason) = compliance::check_handoff_gate(
-            channel.require_handoff_approval && !settings.automated_mode,
+        // Automated mode never waits for a human: handoffs pass up to AUTOMATED_MAX_HOPS, and a
+        // chain that goes past it is ended (logged) instead of hanging on a confirmation dialog.
+        if settings.automated_mode {
+            let limit = AUTOMATED_MAX_HOPS.max(settings.max_delegation_depth);
+            if item.hop_depth > limit {
+                record_activity(
+                    &app,
+                    &state,
+                    ActivityLogEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: now_iso(),
+                        kind: ActivityKind::System,
+                        agent_id: Some(item.target_agent.id.clone()),
+                        agent_name: Some(item.target_agent.name.clone()),
+                        thread_id: Some(thread.id.clone()),
+                        backend: Some(item.target_agent.backend),
+                        summary: format!(
+                            "Automated mode: handoff {} -> @{} dropped at hop {}/{}; post in the channel to start a new chain",
+                            from_name, item.target_agent.name, item.hop_depth, limit
+                        ),
+                        detail: Some(json!({ "channelId": channel.id })),
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                    },
+                );
+                return ChannelHopResult { follow_ups, stop: false };
+            }
+        } else if let Some(reason) = compliance::check_handoff_gate(
+            channel.require_handoff_approval,
             item.hop_depth,
             settings.max_delegation_depth,
         ) {
@@ -1408,6 +1646,68 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
         .db
         .list_channel_messages_since(&thread.id, after_msg_id)
         .unwrap_or_default();
+    // Snapshot the last channel message ID read BEFORE this turn starts so parallel replies posted
+    // while this agent is busy are never skipped on its next turn.
+    let snapshot_last_seen_id = delta_messages.last().map(|m| m.id.clone());
+
+    // Skip ghost turns when an already-initialized session has zero unseen peer/user messages
+    // (e.g. only its own mirrored reply or system notices arrived since `after_msg_id`).
+    if after_msg_id.is_some()
+        && !compliance::mention::has_actionable_delta(&delta_messages, &item.target_agent)
+    {
+        if let Some(ref snap_id) = snapshot_last_seen_id {
+            let prior_sid = session.as_ref().and_then(|s| s.cli_session_id.as_deref());
+            let _ = state.db.upsert_channel_agent_session(
+                &channel.id,
+                &item.target_agent.id,
+                prior_sid,
+                Some(snap_id.as_str()),
+            );
+        }
+        return ChannelHopResult { follow_ups, stop: false };
+    }
+
+    // Settled review requests (PR merged/closed, or verdict already posted) are skipped.
+    if let Some(reason) = stale_review_request(
+        &state,
+        settings.auto_merge_repo_path.trim(),
+        &thread.id,
+        &delta_messages,
+        &item.target_agent,
+    )
+    .await
+    {
+        if let Some(ref snap_id) = snapshot_last_seen_id {
+            let prior_sid = session.as_ref().and_then(|s| s.cli_session_id.as_deref());
+            let _ = state.db.upsert_channel_agent_session(
+                &channel.id,
+                &item.target_agent.id,
+                prior_sid,
+                Some(snap_id.as_str()),
+            );
+        }
+        record_activity(
+            &app,
+            &state,
+            ActivityLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now_iso(),
+                kind: ActivityKind::System,
+                agent_id: Some(item.target_agent.id.clone()),
+                agent_name: Some(item.target_agent.name.clone()),
+                thread_id: Some(thread.id.clone()),
+                backend: Some(item.target_agent.backend),
+                summary: format!("Skipped a stale review request for @{}: {reason}", item.target_agent.name),
+                detail: Some(json!({ "channelId": channel.id })),
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+            },
+        );
+        return ChannelHopResult { follow_ups, stop: false };
+    }
+    let turn_started = now_iso();
+
     let delta_prompt = compliance::format_delta_context(
         &channel.name,
         &delta_messages,
@@ -1506,6 +1806,24 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
         }
     };
 
+    let work_history = state
+        .db
+        .list_messages_by_thread(&work_thread.id)
+        .unwrap_or_default();
+    let stored_cli_session = session.as_ref().and_then(|s| s.cli_session_id.clone());
+    let (prior_cli_session, effective_prompt) = if stored_cli_session.is_some() {
+        match evaluate_channel_session_policy(&work_history, &delta_messages, &item.target_agent) {
+            ChannelSessionPolicy::KeepExisting => (stored_cli_session, delta_prompt.clone()),
+            ChannelSessionPolicy::FreshForReview => (None, delta_prompt.clone()),
+            ChannelSessionPolicy::RotateBloated => (
+                None,
+                with_channel_rotation_context(&work_history, &delta_prompt),
+            ),
+        }
+    } else {
+        (None, delta_prompt.clone())
+    };
+
     // 4. Register turn pump, mark agent running, and emit `AgentTurnStarted` so UI shows who is speaking.
     // Show the delegated instructions in the work thread, above the agent's reply.
     let _ = state.db.insert_message(&Message {
@@ -1521,7 +1839,7 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
                 .as_ref()
                 .map(|(_, n)| format!(" · {n}"))
                 .unwrap_or_default(),
-            delta_prompt
+            effective_prompt
         ),
         thinking: None,
         agent_id: None,
@@ -1557,11 +1875,10 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
         },
     );
 
-    let prior_cli_session = session.as_ref().and_then(|s| s.cli_session_id.clone());
     let request = TurnRequest {
         thread_id: work_thread.id.clone(),
         agent: item.target_agent.clone(),
-        user_prompt: delta_prompt,
+        user_prompt: effective_prompt,
         attachments: if item.hop_depth == 0 {
             user_attachments.clone()
         } else {
@@ -1635,19 +1952,62 @@ async fn run_channel_hop(ctx: ChannelHopCtx, item: ChannelQueueItem) -> ChannelH
         let completed_msg =
             mirror_reply_into_channel(&app, &state, &thread.id, &item.target_agent.id, work_msg);
         let final_sid = outcome.cli_session_id.or(prior_cli_session);
-        // Only advance `last_seen_message_id` on clean completion so an errored or
-        // rate-limited agent does not skip the missed task context when invoked again later.
+        // Advance `last_seen_message_id` to `snapshot_last_seen_id` (the last channel message read
+        // BEFORE this turn ran), NOT `completed_msg.id`, so messages posted by peers in parallel
+        // while this turn was running are never skipped!
         let next_last_seen = if !completed_msg.is_error && !outcome.rate_limited {
-            Some(completed_msg.id.as_str())
+            snapshot_last_seen_id
+                .as_deref()
+                .or(after_msg_id)
+                .or(Some(completed_msg.id.as_str()))
         } else {
             after_msg_id
+        };
+        let retry = if item.prompt_excerpt.starts_with(AUTO_RETRY_MARK) || outcome.rate_limited {
+            None
+        } else {
+            auto_retry_reason(&state, &item.target_agent, &completed_msg.content, &turn_started)
+        };
+        // A session that lost its MCP tools is dropped so the retry starts a fresh CLI session.
+        let keep_sid = match &retry {
+            Some((true, _)) => None,
+            _ => final_sid.as_deref(),
         };
         let _ = state.db.upsert_channel_agent_session(
             &channel.id,
             &item.target_agent.id,
-            final_sid.as_deref(),
+            keep_sid,
             next_last_seen,
         );
+        if let Some((_, note)) = retry {
+            let handle = if item.target_agent.name.contains(char::is_whitespace) {
+                format!("@\"{}\"", item.target_agent.name)
+            } else {
+                format!("@{}", item.target_agent.name)
+            };
+            let content = format!("{AUTO_RETRY_MARK} {handle} {note}");
+            let _ = state.db.insert_message(&Message {
+                id: Uuid::new_v4().to_string(),
+                thread_id: thread.id.clone(),
+                role: MessageRole::User,
+                content: content.clone(),
+                thinking: None,
+                agent_id: None,
+                agent_name: Some("AgentDesk".to_string()),
+                backend: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                is_error: false,
+                created_at: now_iso(),
+            });
+            follow_ups.push(ChannelQueueItem {
+                target_agent: item.target_agent.clone(),
+                hop_depth: item.hop_depth + 1,
+                from_agent: None,
+                prompt_excerpt: content,
+            });
+        }
 
         if !completed_msg.is_error && !outcome.rate_limited {
             let mut pause_for_team_plan_approval = false;
@@ -1901,15 +2261,16 @@ async fn run_channel_orchestration(
     done_tx: watch::Sender<bool>,
 ) {
     let done_guard = DoneSignalGuard::new(done_tx);
-    let mut queue: VecDeque<ChannelQueueItem> = initial_targets
-        .into_iter()
-        .map(|target_agent| ChannelQueueItem {
+    let mut queue: VecDeque<ChannelQueueItem> = VecDeque::new();
+    enqueue_channel_items_deduped(
+        &mut queue,
+        initial_targets.into_iter().map(|target_agent| ChannelQueueItem {
             target_agent,
             hop_depth: 0,
             from_agent: None,
             prompt_excerpt: user_prompt.clone(),
-        })
-        .collect();
+        }),
+    );
 
     // Agents run concurrently (each in its own work thread); one agent handles one hop at a time.
     let active_work_threads: std::sync::Arc<std::sync::Mutex<HashSet<String>>> =
@@ -1938,13 +2299,13 @@ async fn run_channel_orchestration(
             stop = true;
         }
         while let Ok(items) = inbox_rx.try_recv() {
-            queue.extend(items);
+            enqueue_channel_items_deduped(&mut queue, items);
         }
         if !stop {
             let mut waiting: VecDeque<ChannelQueueItem> = VecDeque::new();
             while let Some(item) = queue.pop_front() {
                 if busy.values().any(|a| *a == item.target_agent.id) {
-                    waiting.push_back(item);
+                    enqueue_channel_items_deduped(&mut waiting, std::iter::once(item));
                     continue;
                 }
                 let agent_id = item.target_agent.id.clone();
@@ -1961,7 +2322,7 @@ async fn run_channel_orchestration(
                 }
                 inbox_open = false;
                 while let Ok(items) = inbox_rx.try_recv() {
-                    queue.extend(items);
+                    enqueue_channel_items_deduped(&mut queue, items);
                 }
                 if !stop && !queue.is_empty() {
                     continue;
@@ -1971,7 +2332,7 @@ async fn run_channel_orchestration(
         }
         tokio::select! {
             Some(items) = inbox_rx.recv(), if inbox_open => {
-                queue.extend(items);
+                enqueue_channel_items_deduped(&mut queue, items);
             }
             joined = running.join_next_with_id() => {
                 match joined {
@@ -1980,7 +2341,7 @@ async fn run_channel_orchestration(
                         if result.stop {
                             stop = true;
                         } else {
-                            queue.extend(result.follow_ups);
+                            enqueue_channel_items_deduped(&mut queue, result.follow_ups);
                         }
                     }
                     Some(Err(err)) => {
@@ -2400,11 +2761,17 @@ pub async fn delete_thread(
 pub async fn get_thread_messages(
     state: State<'_, AppState>,
     thread_id: String,
+    limit: Option<u32>,
+    before_id: Option<String>,
 ) -> Result<Vec<Message>, String> {
-    state
-        .db
-        .list_messages_by_thread(&thread_id)
-        .map_err(|e| e.to_string())
+    // Without a limit the whole thread is returned (older callers); the UI pages with a limit.
+    match limit {
+        Some(limit) => state
+            .db
+            .list_messages_page(&thread_id, limit.max(1), before_id.as_deref()),
+        None => state.db.list_messages_by_thread(&thread_id),
+    }
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3350,7 +3717,12 @@ pub async fn list_activity_log(
     state: State<'_, AppState>,
     filter: Option<ActivityFilter>,
 ) -> Result<Vec<ActivityLogEntry>, String> {
-    let filter = filter.unwrap_or_default();
+    let mut filter = filter.unwrap_or_default();
+    // The panel shows at most 500 rows; without a limit every open shipped the whole log
+    // (57k+ rows after a long automated run) to the UI. Export keeps the full log.
+    if filter.limit.is_none() {
+        filter.limit = Some(500);
+    }
     state
         .db
         .query_activity_log(&filter)
@@ -5305,6 +5677,66 @@ fn is_project_lead(state: &AppState, agent_id: &str) -> bool {
 /// open PR when: no blockers (a missing-CI blocker is ignored only while origin/main has no
 /// workflows), lane K gate passed, and independent approvals of the current head exist: 1 for the
 /// default tier, 2 different reviewers for human-review tiers. Authors' own reviews never count.
+/// Automated mode: when a project's agents were paused by a backend quota, post one "resume"
+/// message to the project channel after the quota resets, so the team does not sit idle until a
+/// human notices. Runs on the same 2-minute loop as auto-merge.
+pub async fn quota_resume_tick(app: &AppHandle, state: &AppState) {
+    static PAUSED_UNTIL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let paused = PAUSED_UNTIL.get_or_init(Default::default);
+    if !state.settings.read().await.automated_mode {
+        return;
+    }
+    let now = chrono::Utc::now();
+    let Ok(projects) = state.db.list_projects() else { return };
+    for project in projects {
+        let Some(channel_id) = project.channel_id.clone() else { continue };
+        let Ok(channel) = state.db.get_channel(&channel_id) else { continue };
+        // Latest future reset time among the channel's members (agents paused by quota).
+        let latest_reset = channel
+            .agent_ids
+            .iter()
+            .filter_map(|id| state.db.get_agent(id).ok())
+            .filter_map(|a| a.rate_limit_reset_at)
+            .filter_map(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .filter(|t| *t > now)
+            .max();
+        let due = {
+            let Ok(mut map) = paused.lock() else { return };
+            if let Some(reset) = latest_reset {
+                map.insert(channel_id.clone(), reset.to_rfc3339());
+                None
+            } else {
+                match map.get(&channel_id).cloned() {
+                    Some(reset) => {
+                        let passed = chrono::DateTime::parse_from_rfc3339(&reset)
+                            .map(|t| t.with_timezone(&chrono::Utc) + chrono::Duration::minutes(2) <= now)
+                            .unwrap_or(true);
+                        if passed {
+                            map.remove(&channel_id);
+                            Some(reset)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                }
+            }
+        };
+        let Some(reset) = due else { continue };
+        let content = format!(
+            "AgentDesk: the backend quota that paused this team has reset (paused until {reset}). Lead: resume the plan from the current state. Check open PRs and worktrees first and do not repeat finished work."
+        );
+        let _ = send_channel_message(
+            app.clone(),
+            tauri::Manager::state::<AppState>(app),
+            SendChannelMessageInput { channel_id: channel_id.clone(), content, attachments: Vec::new() },
+        )
+        .await;
+    }
+}
+
 pub async fn auto_merge_tick(app: &AppHandle, state: &AppState) {
     use crate::orchestration::{github, review_guard as rg};
     let settings = state.settings.read().await.clone();
@@ -5334,20 +5766,91 @@ pub async fn auto_merge_tick(app: &AppHandle, state: &AppState) {
             continue;
         }
         let author = find_pr_author_agent(state, pr.number);
-        let records = review_records_for(state, pr.number, &pr.head_sha);
         // Two reviewers for risky tiers, and for anything a project Team Lead wrote (its specs,
         // ADRs, contracts): the Lead never reviews its own work, so two others must.
         let author_is_lead = author.as_deref().is_some_and(|a| is_project_lead(state, a));
         let needed = if pr.needs_human_review || author_is_lead { 2 } else { 1 };
-        let Ok(approvers) = rg::auto_merge_approvers(
-            &records,
-            pr.task_id.as_deref(),
-            &pr.branch,
-            author.as_deref(),
-            needed,
-        ) else {
+        let approvers_at = |sha: &str| {
+            let records = review_records_for(state, pr.number, sha);
+            rg::auto_merge_approvers(
+                &records,
+                pr.task_id.as_deref(),
+                &pr.branch,
+                author.as_deref(),
+                needed,
+            )
+        };
+        // Approvals carry over pure "merge main into the branch" commits (made by the update
+        // below, possibly several times while main moves): walk back through them to the last
+        // commit someone actually reviewed. CI must still pass on the current head.
+        let mut reviewed_sha = pr.head_sha.clone();
+        let mut approvers = approvers_at(&reviewed_sha);
+        for _ in 0..8 {
+            if approvers.is_ok() {
+                break;
+            }
+            let Some(base) = github::main_merge_parent(&repo, &reviewed_sha).await else {
+                break;
+            };
+            reviewed_sha = base;
+            approvers = approvers_at(&reviewed_sha);
+        }
+        let Ok(approvers) = approvers else {
             continue;
         };
+        // Art PRs are accepted by the art reviewer, not by any non-author agent.
+        if pr.branch.starts_with("art/")
+            && !approvers.iter().any(|a| a.to_ascii_lowercase().contains("art-reviewer"))
+        {
+            continue;
+        }
+        // Green CI on a branch that is behind main proves nothing about main after the merge
+        // (PR #32 broke main this way). Bring the branch up to date instead; the next tick sees
+        // the new head once CI on it is green, and the approvals carry over (see above).
+        if github::is_behind_main(&repo, &pr.head_sha).await {
+            // One attempt per head commit, so a conflicting branch is not retried (and logged)
+            // every tick.
+            static TRIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::OnceLock::new();
+            let key = format!("{}@{}", pr.number, pr.head_sha);
+            let first_try = TRIED
+                .get_or_init(Default::default)
+                .lock()
+                .map(|mut s| s.insert(key))
+                .unwrap_or(false);
+            if !first_try {
+                continue;
+            }
+            let updated = github::update_branch(&repo, pr.number).await;
+            record_activity(
+                app,
+                state,
+                ActivityLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now_iso(),
+                    kind: ActivityKind::System,
+                    agent_id: None,
+                    agent_name: None,
+                    thread_id: None,
+                    backend: None,
+                    summary: match &updated {
+                        Ok(()) => format!(
+                            "PR #{} is approved but behind main: merged main into its branch; it auto-merges once CI passes",
+                            pr.number
+                        ),
+                        Err(e) => format!(
+                            "PR #{} is approved but behind main and could not be updated (author must merge main): {e}",
+                            pr.number
+                        ),
+                    },
+                    detail: Some(json!({ "pr": pr.number, "head": pr.head_sha })),
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
+                },
+            );
+            continue;
+        }
         let result =
             github::merge_pull_request(&repo, pr.number, true, &tiers, Some(&pr.head_sha), !has_ci).await;
         let (kind, summary) = match &result {
@@ -7029,6 +7532,7 @@ Here is the team plan:
 #[cfg(test)]
 mod backend_switch_tests {
     use super::*;
+    use crate::models::UsageInfo;
 
     fn msg(role: MessageRole, content: &str, backend: Option<BackendKind>) -> Message {
         Message {
@@ -7099,5 +7603,71 @@ mod backend_switch_tests {
         assert!(out.chars().count() < CARRY_MAX_TOTAL_CHARS + 1_000);
         assert!(out.contains("a59"));
         assert!(!out.contains("a10"));
+    }
+
+    #[test]
+    fn channel_queue_dedup_keeps_lowest_hop_and_session_policy_rotates_reviews_and_bloat() {
+        let lead = agent_on(BackendKind::Agy);
+        let mut q: VecDeque<ChannelQueueItem> = VecDeque::new();
+        enqueue_channel_items_deduped(
+            &mut q,
+            vec![
+                ChannelQueueItem {
+                    target_agent: lead.clone(),
+                    hop_depth: 2,
+                    from_agent: Some(("r1".into(), "rev1".into())),
+                    prompt_excerpt: "first report".into(),
+                },
+                ChannelQueueItem {
+                    target_agent: lead.clone(),
+                    hop_depth: 2,
+                    from_agent: Some(("r2".into(), "rev2".into())),
+                    prompt_excerpt: "second report".into(),
+                },
+                ChannelQueueItem {
+                    target_agent: lead.clone(),
+                    hop_depth: 0,
+                    from_agent: None,
+                    prompt_excerpt: "user message".into(),
+                },
+            ],
+        );
+        assert_eq!(q.len(), 1, "three concurrent wakeups for one agent collapse into one queued turn");
+        assert_eq!(q[0].hop_depth, 0);
+
+        let mut reviewer = agent_on(BackendKind::Agy);
+        reviewer.id = "rev".into();
+        reviewer.name = "agy-reviewer".into();
+        let review_delta = vec![Message {
+            agent_id: Some("lead".into()),
+            ..msg(
+                MessageRole::Assistant,
+                "@agy-reviewer Please review PR #24 at b60d978",
+                Some(BackendKind::Agy),
+            )
+        }];
+        assert_eq!(
+            evaluate_channel_session_policy(&[], &review_delta, &reviewer),
+            ChannelSessionPolicy::FreshForReview
+        );
+
+        // Bloated session (~200k tokens on a 0-tool turn) triggers automatic session rotation.
+        let mut bloated_reply = msg(MessageRole::Assistant, "Wave 1 dispatched.", Some(BackendKind::Agy));
+        bloated_reply.usage = Some(UsageInfo {
+            input_tokens: 10_000,
+            output_tokens: 1_000,
+            cache_read_tokens: Some(190_000),
+            cache_write_tokens: None,
+            cost_usd: None,
+            duration_ms: None,
+        });
+        let normal_delta = vec![msg(MessageRole::User, "status?", None)];
+        assert_eq!(
+            evaluate_channel_session_policy(&[bloated_reply.clone()], &normal_delta, &lead),
+            ChannelSessionPolicy::RotateBloated
+        );
+        let carried = with_channel_rotation_context(&[bloated_reply], "delta block");
+        assert!(carried.contains("Wave 1 dispatched."));
+        assert!(carried.ends_with("\n\ndelta block"));
     }
 }

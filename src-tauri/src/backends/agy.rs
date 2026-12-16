@@ -104,6 +104,7 @@ fn well_known_install_paths() -> Vec<PathBuf> {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let base = PathBuf::from(local_app_data);
             paths.push(base.join("Programs").join("agy").join("agy.exe"));
+            paths.push(base.join("agy").join("bin").join("agy.exe"));
             paths.push(base.join("agy").join("agy.exe"));
         }
         if let Some(home) = dirs::home_dir() {
@@ -239,6 +240,10 @@ pub fn evaluate_agy_approval_policy(
         }
     }
 
+    if let Err(reason) = check_agy_tool_config_allowed(&agent.tool_config, req) {
+        return ApprovalPolicyOutcome::ComplianceDenied { reason };
+    }
+
     if agent.autonomous_mode || crate::backends::automated_mode() {
         return ApprovalPolicyOutcome::AutoApprovedAutonomous;
     }
@@ -256,6 +261,127 @@ pub fn evaluate_agy_approval_policy(
     ApprovalPolicyOutcome::RequireUserApproval {
         category: classify_acp_tool(&req.tool_name, req.tool_kind.as_deref()),
     }
+}
+
+/// Enforces `agent.tool_config` capability toggles (`allow_mcp`, `allow_web`, `allow_shell`,
+/// `allow_files_write`, `allow_files_read`, `disallowed_tools`) and blocks transient in-process
+/// `schedule` timers before autonomous/automated auto-approval.
+fn check_agy_tool_config_allowed(
+    tc: &crate::models::AgentToolConfig,
+    req: &AcpPermissionRequest,
+) -> Result<(), String> {
+    let name_trimmed = req.tool_name.trim();
+    let lower_name = name_trimmed.to_ascii_lowercase();
+    let lower_kind = req
+        .tool_kind
+        .as_deref()
+        .map(|k| k.trim().to_ascii_lowercase());
+
+    if tc
+        .disallowed_tools
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|d| d.eq_ignore_ascii_case(name_trimmed))
+    {
+        return Err(format!(
+            "Tool `{}` is disallowed by this agent's tool configuration.",
+            name_trimmed
+        ));
+    }
+
+    if lower_name == "schedule" {
+        return Err(
+            "Tool `schedule` is disabled in AgentDesk turns (use AgentDesk Scheduled Tasks instead)."
+                .to_string(),
+        );
+    }
+
+    let is_mcp = lower_name.starts_with("mcp_")
+        || lower_name.starts_with("mcp__")
+        || matches!(
+            lower_name.as_str(),
+            "call_mcp_tool" | "list_resources" | "read_resource"
+        );
+    if is_mcp && !tc.allow_mcp {
+        return Err(format!(
+            "MCP tool `{}` is disabled for this agent (`allow_mcp = false`).",
+            name_trimmed
+        ));
+    }
+
+    let is_web = matches!(lower_kind.as_deref(), Some("fetch"))
+        || matches!(
+            lower_name.as_str(),
+            "websearch" | "search_web" | "webfetch" | "read_url_content"
+        );
+    if is_web && !tc.allow_web {
+        return Err(format!(
+            "Web tool `{}` is disabled for this agent (`allow_web = false`).",
+            name_trimmed
+        ));
+    }
+
+    let is_shell = matches!(lower_kind.as_deref(), Some("execute") | Some("shell"))
+        || matches!(
+            lower_name.as_str(),
+            "run_command" | "bash" | "sh" | "powershell" | "cmd" | "send_command_input"
+        );
+    if is_shell && !tc.allow_shell {
+        return Err(format!(
+            "Shell tool `{}` is disabled for this agent (`allow_shell = false`).",
+            name_trimmed
+        ));
+    }
+
+    let is_write = matches!(
+        lower_kind.as_deref(),
+        Some("edit") | Some("write") | Some("delete") | Some("move")
+    ) || matches!(
+        lower_name.as_str(),
+        "write"
+            | "write_file"
+            | "write_to_file"
+            | "edit"
+            | "edit_file"
+            | "multi_edit"
+            | "multiedit"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "delete_file"
+            | "notebookedit"
+    );
+    if is_write && !tc.allow_files_write {
+        return Err(format!(
+            "File write tool `{}` is disabled for this agent (`allow_files_write = false`).",
+            name_trimmed
+        ));
+    }
+
+    let is_file_read = matches!(lower_kind.as_deref(), Some("read") | Some("search"))
+        || matches!(
+            lower_name.as_str(),
+            "read"
+                | "read_file"
+                | "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "glob"
+                | "find_by_name"
+                | "grep"
+                | "grep_search"
+                | "ls"
+                | "list_dir"
+                | "listdir"
+        );
+    if is_file_read && !tc.allow_files_read {
+        return Err(format!(
+            "File read tool `{}` is disabled for this agent (`allow_files_read = false`).",
+            name_trimmed
+        ));
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -2628,6 +2754,56 @@ mod tests {
             evaluate_agy_approval_policy(&agent, &outside_loc_req, &guard),
             ApprovalPolicyOutcome::ComplianceDenied { .. }
         ));
+    }
+
+    #[test]
+    fn approval_policy_enforces_tool_config_and_blocks_schedule_even_in_autonomous_mode() {
+        let mut agent = sample_agy_agent("/tmp/agy-ws");
+        agent.autonomous_mode = true;
+        agent.tool_config = AgentToolConfig {
+            allow_files_read: true,
+            allow_files_write: false,
+            allow_shell: false,
+            allow_web: false,
+            allow_mcp: false,
+            allowed_tools: vec![],
+            disallowed_tools: vec!["custom_secret_tool".into()],
+        };
+        let guard = mock_compliance_guard();
+
+        let mk_req = |name: &str, kind: Option<&str>| AcpPermissionRequest {
+            id: json!("1"),
+            session_id: Some("s1".into()),
+            tool_call_id: Some("tc-1".into()),
+            tool_name: name.into(),
+            tool_kind: kind.map(String::from),
+            title: None,
+            input: json!({}),
+            locations: vec![],
+            options: vec![],
+        };
+
+        assert_eq!(
+            evaluate_agy_approval_policy(&agent, &mk_req("read_file", Some("read")), &guard),
+            ApprovalPolicyOutcome::AutoApprovedAutonomous
+        );
+        for blocked in [
+            mk_req("schedule", None),
+            mk_req("search_web", Some("fetch")),
+            mk_req("call_mcp_tool", None),
+            mk_req("run_command", Some("execute")),
+            mk_req("write_file", Some("edit")),
+            mk_req("custom_secret_tool", None),
+        ] {
+            assert!(
+                matches!(
+                    evaluate_agy_approval_policy(&agent, &blocked, &guard),
+                    ApprovalPolicyOutcome::ComplianceDenied { .. }
+                ),
+                "expected tool `{}` to be denied by tool_config",
+                blocked.tool_name
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -26,7 +26,8 @@ pub use limits::{
     DEFAULT_CONCURRENCY_CAP, DEFAULT_DAILY_SCHEDULE_CAP, DEFAULT_RATE_LIMIT_FALLBACK_SECS,
 };
 pub use mention::{
-    check_handoff_gate, extract_mentions, format_delta_context, resolve_mentioned_agents,
+    check_handoff_gate, extract_mentions, format_delta_context, has_actionable_delta,
+    message_mentions_agent, resolve_mentioned_agents,
 };
 pub use redact::{redact_json, redact_secrets};
 pub use path_guard::{

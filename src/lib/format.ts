@@ -156,9 +156,35 @@ export function compactPath(path: string, maxLen = 36): string {
 }
 
 /** Agent model for display: `claude-opus-5-5:medium` -> `claude-opus-5-5 · medium`, empty -> `default`. */
+const EFFORT_SUFFIX = /[-:](minimal|low|medium|high|xhigh|max)$/i;
+
+/**
+ * Short model label: family/version + effort, e.g. "gemini-4-neon-xhigh" -> "Neon | XHIGH",
+ * "claude-opus-5-5:medium" -> "Opus 5.5 | MEDIUM". Unknown ids fall back to a tidied id.
+ */
 export function formatAgentModel(model: string | null | undefined): string {
-  const m = (model ?? "").trim();
+  let m = (model ?? "").trim();
   if (!m) return "default";
-  const i = m.lastIndexOf(":");
-  return i > 0 ? `${m.slice(0, i)} · ${m.slice(i + 1)}` : m;
+  let effort = "";
+  const e = EFFORT_SUFFIX.exec(m);
+  if (e) {
+    effort = e[1].toUpperCase();
+    m = m.slice(0, e.index);
+  }
+  // Drop the vendor prefix ("claude-", "gemini-4-", "gpt-" stays meaningful so keep it).
+  m = m.replace(/^claude-/i, "").replace(/^gemini-\d+(\.\d+)?-/i, "");
+  // Join version digits with dots and capitalise words: "opus-5-5" -> "Opus 5.5".
+  const name = m
+    .split("-")
+    .reduce<string[]>((parts, tok) => {
+      const prev = parts[parts.length - 1];
+      if (/^\d+$/.test(tok) && prev && /^\d+(\.\d+)*$/.test(prev)) {
+        parts[parts.length - 1] = `${prev}.${tok}`;
+      } else {
+        parts.push(/^\d/.test(tok) ? tok : tok.charAt(0).toUpperCase() + tok.slice(1));
+      }
+      return parts;
+    }, [])
+    .join(" ");
+  return effort ? `${name} | ${effort}` : name;
 }

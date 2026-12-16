@@ -255,8 +255,74 @@ pub fn resolve_mentioned_agents(
     resolved
 }
 
-/// Formats only the unseen delta messages in a shared channel for `target_agent`,
-/// labeling every speaker with agent name + backend and listing peer `@mention` handles.
+/// Returns `true` when `text` explicitly `@mentions` `agent_name` (outside code blocks/spans).
+pub fn message_mentions_agent(text: &str, agent_name: &str) -> bool {
+    extract_mentions(text)
+        .iter()
+        .any(|token| mention_matches_agent(token, agent_name))
+}
+
+/// Returns `true` when `delta_messages` contains at least one unseen `User` or peer `Assistant`
+/// message (ignoring `target_agent`'s own mirrored replies and `System`/`Tool` notices).
+pub fn has_actionable_delta(delta_messages: &[Message], target_agent: &Agent) -> bool {
+    delta_messages.iter().any(|m| {
+        matches!(m.role, MessageRole::User | MessageRole::Assistant)
+            && m.agent_id.as_deref() != Some(target_agent.id.as_str())
+    })
+}
+
+/// Max characters of one directly relevant channel message (`User` or `@target_agent`).
+const DELTA_MESSAGE_MAX_CHARS: usize = 6_000;
+/// Head/tail split when truncating a long message so trailing `@mention` handoffs & PR SHAs survive.
+const DELTA_HEAD_CHARS: usize = 2_400;
+const DELTA_TAIL_CHARS: usize = 3_600;
+/// Compact 1-line digest cap for peer-to-peer messages shown only to the channel's lead coordinator.
+const LEAD_PEER_DIGEST_CHARS: usize = 220;
+const LEAD_MAX_PEER_DIGESTS: usize = 6;
+/// Max characters of all formatted delta messages together (newest kept first).
+const DELTA_TOTAL_MAX_CHARS: usize = 20_000;
+
+fn truncate_head_tail(body: &str, max_chars: usize, head_chars: usize, tail_chars: usize) -> String {
+    let total = body.chars().count();
+    if total <= max_chars {
+        return body.to_string();
+    }
+    let head: String = body.chars().take(head_chars).collect();
+    let tail: String = body
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    format!("{head}\n  [... {omitted} chars omitted; message truncated ...]\n{tail}")
+}
+
+fn compact_one_line(body: &str, max_chars: usize) -> String {
+    let single: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let cut: String = single.chars().take(max_chars).collect();
+        format!("{cut}…")
+    }
+}
+
+fn format_speaker(msg: &Message) -> String {
+    match msg.role {
+        MessageRole::User => "User".to_string(),
+        MessageRole::Assistant => {
+            let name = msg.agent_name.as_deref().unwrap_or("Assistant");
+            match msg.backend {
+                Some(b) => format!("{name} [{}]", b.as_str()),
+                None => name.to_string(),
+            }
+        }
+        MessageRole::System => "System".to_string(),
+        MessageRole::Tool => "Tool".to_string(),
+    }
+}
+
+/// Formats only the unseen, relevant delta messages in a shared channel for `target_agent`,
+/// stripping self-echoes and unrelated peer chatter while preserving trailing handoff instructions.
 pub fn format_delta_context(
     channel_name: &str,
     delta_messages: &[Message],
@@ -295,36 +361,100 @@ pub fn format_delta_context(
             "Only @mention a peer when handing off a task; never @mention yourself.\n",
         );
     }
+    out.push_str(
+        "Keep channel replies concise (<= 1,200 chars: status, PR/commit/file refs, blockers, and any @mention handoff). Put detailed logs or tables in files or PR descriptions, not in the channel.\n",
+    );
+
+    // Channel lead (first member in channel order, e.g. Project Team Lead) gets brief 1-line digests
+    // of peer-to-peer traffic; specialists only receive User messages and messages mentioning them.
+    let is_channel_lead = channel_agents
+        .first()
+        .is_some_and(|first| first.id == target_agent.id)
+        && channel_agents.len() > 1;
+
+    // Exclude own mirrored replies and internal System/Tool notices.
+    let candidates: Vec<&Message> = delta_messages
+        .iter()
+        .filter(|m| {
+            matches!(m.role, MessageRole::User | MessageRole::Assistant)
+                && m.agent_id.as_deref() != Some(target_agent.id.as_str())
+        })
+        .collect();
 
     out.push_str("\n--- New channel messages since your last turn ---\n");
-    if delta_messages.is_empty() {
+    if candidates.is_empty() {
         out.push_str("(No new messages.)\n");
+        out.push_str("--- End of delta ---\n");
+        return out;
+    }
+
+    let is_direct = |m: &&Message| -> bool {
+        m.role == MessageRole::User || message_mentions_agent(&m.content, &target_agent.name)
+    };
+
+    let mut direct_msgs: Vec<&Message> = candidates.iter().copied().filter(is_direct).collect();
+    let mut unrelated_msgs: Vec<&Message> =
+        candidates.iter().copied().filter(|m| !is_direct(m)).collect();
+
+    // Fallback (e.g. Team Plan JSON initial delegation where the Lead did not write prose `@agent`):
+    // keep the single newest peer message so the assignee never wakes up to an empty prompt.
+    if direct_msgs.is_empty() {
+        if let Some(newest_peer) = unrelated_msgs.pop() {
+            direct_msgs.push(newest_peer);
+        }
+    }
+
+    let omitted_unrelated = if is_channel_lead {
+        unrelated_msgs.len().saturating_sub(LEAD_MAX_PEER_DIGESTS)
     } else {
-        for msg in delta_messages {
-            let speaker = match msg.role {
-                MessageRole::User => "User".to_string(),
-                MessageRole::Assistant => {
-                    let name = msg
-                        .agent_name
-                        .as_deref()
-                        .unwrap_or("Assistant");
-                    match msg.backend {
-                        Some(b) => format!("{name} [{}]", b.as_str()),
-                        None => name.to_string(),
-                    }
-                }
-                MessageRole::System => "System".to_string(),
-                MessageRole::Tool => "Tool".to_string(),
-            };
-            out.push_str(&format!("[{speaker}]: {}\n", msg.content.trim()));
-            if !msg.attachments.is_empty() {
-                let names: Vec<&str> = msg
-                    .attachments
-                    .iter()
-                    .map(|a| a.original_name.as_str())
-                    .collect();
-                out.push_str(&format!("  (Attachments: {})\n", names.join(", ")));
-            }
+        unrelated_msgs.len()
+    };
+
+    // Budget newest relevant messages first so older backlog never crowds out the latest instruction.
+    let mut kept_direct = 0usize;
+    let mut used_chars = 0usize;
+    for msg in direct_msgs.iter().rev() {
+        let len = msg.content.trim().chars().count().min(DELTA_MESSAGE_MAX_CHARS) + 64;
+        if kept_direct > 0 && used_chars + len > DELTA_TOTAL_MAX_CHARS {
+            break;
+        }
+        used_chars += len;
+        kept_direct += 1;
+    }
+    let skipped_older_direct = direct_msgs.len() - kept_direct;
+
+    if skipped_older_direct > 0 || omitted_unrelated > 0 {
+        out.push_str(&format!(
+            "({} older messages and {} unrelated peer messages omitted to keep this prompt short; ask in the channel if you need them.)\n",
+            skipped_older_direct, omitted_unrelated
+        ));
+    }
+
+    if is_channel_lead && !unrelated_msgs.is_empty() {
+        let start = unrelated_msgs.len().saturating_sub(LEAD_MAX_PEER_DIGESTS);
+        for msg in &unrelated_msgs[start..] {
+            let speaker = format_speaker(msg);
+            let digest = compact_one_line(msg.content.trim(), LEAD_PEER_DIGEST_CHARS);
+            out.push_str(&format!("[{speaker} (peer activity summary)]: {digest}\n"));
+        }
+    }
+
+    for msg in &direct_msgs[skipped_older_direct..] {
+        let speaker = format_speaker(msg);
+        let body = truncate_head_tail(
+            msg.content.trim(),
+            DELTA_MESSAGE_MAX_CHARS,
+            DELTA_HEAD_CHARS,
+            DELTA_TAIL_CHARS,
+        );
+        out.push_str(&format!("[{speaker}]: {body}\n"));
+        if !msg.attachments.is_empty() {
+            let names: Vec<&str> = msg
+                .attachments
+                .iter()
+                .map(|a| a.original_name.as_str())
+                .collect();
+            out.push_str(&format!("  (Attachments: {})\n", names.join(", ")));
         }
     }
     out.push_str("--- End of delta ---\n");
@@ -426,6 +556,92 @@ After fence: @Deployer! And Thai @นักพัฒนา works too.
         let from_user = resolve_mentioned_agents("@coder please check @code_reviewer", &agents, None);
         let user_ids: Vec<&str> = from_user.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(user_ids, vec!["a1", "a2"]);
+    }
+
+    #[test]
+    fn test_format_delta_context_keeps_newest_within_budget() {
+        let a = make_agent("a1", "agy-impl-2", BackendKind::Agy);
+        let msg = |n: usize, content: String| Message {
+            id: format!("m{n}"),
+            thread_id: "t1".to_string(),
+            role: MessageRole::User,
+            content,
+            thinking: None,
+            agent_id: None,
+            agent_name: None,
+            backend: None,
+            attachments: vec![],
+            tool_calls: vec![],
+            usage: None,
+            is_error: false,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+        };
+        let mut delta: Vec<Message> =
+            (0..40).map(|n| msg(n, format!("old {n} {}", "x".repeat(3_000)))).collect();
+        delta.push(msg(99, format!("NEWEST: start T-007 {}", "y".repeat(20_000))));
+        let out = format_delta_context("mech", &delta, &a, &[a.clone()]);
+        assert!(out.contains("NEWEST: start T-007"));
+        assert!(out.contains("message truncated"));
+        assert!(out.contains("older messages"));
+        assert!(!out.contains("old 0 "));
+        assert!(out.chars().count() < 26_000, "len {}", out.chars().count());
+    }
+
+    #[test]
+    fn test_format_delta_context_strips_unrelated_peer_noise_and_preserves_trailing_handoff() {
+        let lead = make_agent("lead", "Mech Lead", BackendKind::Agy);
+        let impl2 = make_agent("impl2", "agy-impl-2", BackendKind::Agy);
+        let modeler = make_agent("mod", "agy-modeler", BackendKind::Agy);
+        let art_rev = make_agent("art", "agy-art-reviewer", BackendKind::Agy);
+        let roster = vec![lead.clone(), impl2.clone(), modeler.clone(), art_rev.clone()];
+
+        let peer_msg = |id: &str, aid: &str, name: &str, content: String| Message {
+            id: id.to_string(),
+            thread_id: "t1".to_string(),
+            role: MessageRole::Assistant,
+            content,
+            thinking: None,
+            agent_id: Some(aid.to_string()),
+            agent_name: Some(name.to_string()),
+            backend: Some(BackendKind::Agy),
+            attachments: vec![],
+            tool_calls: vec![],
+            usage: None,
+            is_error: false,
+            created_at: "2026-12-15T09:00:00Z".to_string(),
+        };
+
+        // Lead assigns T-011 at the END of a long 12,000-char message, followed by three 15,000-char
+        // unrelated 3D modeling messages between modeler and art-reviewer, plus impl2's own echo.
+        let delta = vec![
+            peer_msg(
+                "m1",
+                "lead",
+                "Mech Lead",
+                format!("Wave 2 status header\n{}\n@agy-impl-2 Start T-011 on branch task/T-011-sim", "z".repeat(12_000)),
+            ),
+            peer_msg("m2", "mod", "agy-modeler", format!("Blender mesh slot 5 {} @agy-art-reviewer review PR #19", "b".repeat(15_000))),
+            peer_msg("m3", "art", "agy-art-reviewer", format!("Reviewed PR #19 {} @agy-modeler start slot 6", "r".repeat(15_000))),
+            peer_msg("m4", "impl2", "agy-impl-2", "My own old mirrored reply that must not echo".to_string()),
+        ];
+
+        let for_specialist = format_delta_context("Mech Game", &delta, &impl2, &roster);
+        assert!(for_specialist.contains("@agy-impl-2 Start T-011 on branch task/T-011-sim"), "trailing handoff must survive head+tail truncation");
+        assert!(for_specialist.contains("Wave 2 status header"));
+        assert!(!for_specialist.contains("Blender mesh slot 5"), "unrelated 3D chatter must be omitted for specialist");
+        assert!(!for_specialist.contains("My own old mirrored reply"), "self-echo must be omitted");
+        assert!(for_specialist.contains("2 unrelated peer messages omitted"));
+        assert!(for_specialist.chars().count() < 8_000, "specialist prompt must stay tiny: {}", for_specialist.chars().count());
+
+        // Channel lead gets compact 1-line summaries of peer-to-peer progress without 15k essays.
+        let for_lead = format_delta_context("Mech Game", &delta, &lead, &roster);
+        assert!(for_lead.contains("(peer activity summary)]: Blender mesh slot 5"));
+        assert!(for_lead.chars().count() < 2_500, "lead digest must stay compact: {}", for_lead.chars().count());
+
+        // Only self-messages or system messages -> not actionable (prevents ghost turns).
+        let only_self = vec![peer_msg("m4", "impl2", "agy-impl-2", "ack".to_string())];
+        assert!(!has_actionable_delta(&only_self, &impl2));
+        assert!(has_actionable_delta(&delta, &impl2));
     }
 
     #[test]

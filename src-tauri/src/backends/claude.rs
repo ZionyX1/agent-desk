@@ -516,6 +516,9 @@ pub struct ClaudeCodeAdapter {
     /// Last 5h/weekly usage windows seen in a turn's `rate_limit_event` (Claude has no
     /// non-interactive usage command, and reading its OAuth credentials is forbidden).
     usage_windows: Arc<RwLock<Vec<ClaudeUsageWindow>>>,
+    /// Tracks last cumulative `total_cost_usd` reported per Claude CLI `session_id` so
+    /// `--resume` turns record per-turn cost deltas rather than re-summing running totals.
+    session_cumulative_cost: Arc<Mutex<HashMap<String, f64>>>,
 }
 
 impl ClaudeCodeAdapter {
@@ -526,6 +529,7 @@ impl ClaudeCodeAdapter {
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             rate_limit: Arc::new(RwLock::new(CachedRateLimit::default())),
             usage_windows: Arc::new(RwLock::new(Vec::new())),
+            session_cumulative_cost: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -705,6 +709,7 @@ impl BackendAdapter for ClaudeCodeAdapter {
             pending_approvals: Arc::clone(&self.pending_approvals),
             rate_limit: Arc::clone(&self.rate_limit),
             usage_windows: Arc::clone(&self.usage_windows),
+            session_cumulative_cost: Arc::clone(&self.session_cumulative_cost),
             cancel_rx,
         };
 
@@ -860,7 +865,30 @@ struct TurnTaskContext {
     pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     rate_limit: Arc<RwLock<CachedRateLimit>>,
     usage_windows: Arc<RwLock<Vec<ClaudeUsageWindow>>>,
+    session_cumulative_cost: Arc<Mutex<HashMap<String, f64>>>,
     cancel_rx: watch::Receiver<bool>,
+}
+
+/// Converts Claude Code's cumulative session `total_cost_usd` (`--resume`) into a per-turn delta.
+pub(crate) fn normalize_claude_turn_usage(
+    mut usage: Option<UsageInfo>,
+    session_id: Option<&str>,
+    prev_costs: &mut HashMap<String, f64>,
+) -> Option<UsageInfo> {
+    if let (Some(ref mut u), Some(sid)) = (
+        &mut usage,
+        session_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if let Some(raw) = u.cost_usd {
+            let delta = match prev_costs.get(sid) {
+                Some(&prev) if raw >= prev => ((raw - prev).max(0.0) * 1e8).round() / 1e8,
+                _ => (raw.max(0.0) * 1e8).round() / 1e8,
+            };
+            prev_costs.insert(sid.to_string(), raw);
+            u.cost_usd = Some(delta);
+        }
+    }
+    usage
 }
 
 struct TurnAccumulator {
@@ -1531,7 +1559,16 @@ async fn handle_stream_frame(
             }
 
             let is_err = turn_result.effective_is_error();
-            let usage = turn_result.usage.clone().or_else(|| acc.last_usage.clone());
+            let raw_usage = turn_result.usage.clone().or_else(|| acc.last_usage.clone());
+            let usage = {
+                let mut prev_costs = ctx.session_cumulative_cost.lock().await;
+                normalize_claude_turn_usage(
+                    raw_usage,
+                    acc.cli_session_id.as_deref(),
+                    &mut prev_costs,
+                )
+            };
+            acc.last_usage = usage.clone();
             let finalized_tools = acc.finalize_tool_calls().await;
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
 
@@ -2554,6 +2591,35 @@ exit 1
             "expected CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 on spawned claude command, got: {:?}",
             envs
         );
+    }
+
+    #[test]
+    fn claude_cumulative_session_cost_normalizes_to_per_turn_deltas() {
+        let mut prev_costs = HashMap::new();
+        let mk_usage = |cost: f64| {
+            Some(UsageInfo {
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: Some(1_000),
+                cache_write_tokens: None,
+                cost_usd: Some(cost),
+                duration_ms: Some(1_200),
+            })
+        };
+
+        let t1 = normalize_claude_turn_usage(mk_usage(3.91), Some("sess-1"), &mut prev_costs)
+            .unwrap();
+        let t2 = normalize_claude_turn_usage(mk_usage(7.94), Some("sess-1"), &mut prev_costs)
+            .unwrap();
+        let t3 = normalize_claude_turn_usage(mk_usage(8.30), Some("sess-1"), &mut prev_costs)
+            .unwrap();
+        let other = normalize_claude_turn_usage(mk_usage(0.45), Some("sess-2"), &mut prev_costs)
+            .unwrap();
+
+        assert_eq!(t1.cost_usd, Some(3.91));
+        assert_eq!(t2.cost_usd, Some(4.03));
+        assert_eq!(t3.cost_usd, Some(0.36));
+        assert_eq!(other.cost_usd, Some(0.45));
     }
 
     #[cfg(unix)]

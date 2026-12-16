@@ -263,6 +263,57 @@ pub fn is_missing_ci_blocker(b: &str) -> bool {
 }
 
 /// True when `origin/main` of `repo` has any GitHub Actions workflow file (CI exists).
+/// True when `head_sha` does not contain the current tip of `main`. A PR like that passed CI
+/// against an old base, so merging it can break main even with every check green.
+/// Errors count as behind (the merge waits rather than risk main).
+pub async fn is_behind_main(repo: &Path, head_sha: &str) -> bool {
+    let endpoint = format!("repos/{{owner}}/{{repo}}/compare/main...{head_sha}");
+    match run_gh(repo, &["api", &endpoint, "--jq", ".behind_by"]).await {
+        Ok(out) => out.trim().parse::<u64>().map_or(true, |n| n > 0),
+        Err(_) => true,
+    }
+}
+
+/// `OPEN`, `MERGED` or `CLOSED` for PR `number`; None when gh fails.
+pub async fn pr_state(repo: &Path, number: u64) -> Option<String> {
+    run_gh(repo, &["pr", "view", &number.to_string(), "--json", "state", "--jq", ".state"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Merges the base branch into a PR branch on GitHub (`gh pr update-branch`, merge commit).
+pub async fn update_branch(repo: &Path, number: u64) -> Result<(), String> {
+    run_gh(repo, &["pr", "update-branch", &number.to_string()]).await.map(|_| ())
+}
+
+/// If `head_sha` is a merge commit whose first parent is the reviewed branch tip and whose
+/// second parent is already on `main` (exactly what `update_branch` creates), returns that first
+/// parent so its reviews can count for `head_sha`. Anything else returns None.
+pub async fn main_merge_parent(repo: &Path, head_sha: &str) -> Option<String> {
+    let commit = format!("repos/{{owner}}/{{repo}}/commits/{head_sha}");
+    // Only GitHub's own clean merge (committer web-flow) qualifies: a hand-made merge commit
+    // could hide new code in its conflict resolution.
+    let info = run_gh(
+        repo,
+        &["api", &commit, "--jq", "[.committer.login // \"\"] + [.parents[].sha] | join(\" \")"],
+    )
+    .await
+    .ok()?;
+    let parts: Vec<&str> = info.split_whitespace().collect();
+    let [committer, branch_tip, from_main] = parts.as_slice() else {
+        return None;
+    };
+    if *committer != "web-flow" {
+        return None;
+    }
+    // main must contain the second parent: compare(from_main...main) is "ahead" or "identical".
+    let cmp = format!("repos/{{owner}}/{{repo}}/compare/{from_main}...main");
+    let status = run_gh(repo, &["api", &cmp, "--jq", ".status"]).await.ok()?;
+    matches!(status.trim(), "ahead" | "identical").then(|| branch_tip.to_string())
+}
+
 pub async fn repo_has_workflows(repo: &Path) -> bool {
     let git = |args: &[&str]| {
         let mut cmd = Command::new("git");

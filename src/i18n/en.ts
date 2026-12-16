@@ -577,6 +577,7 @@ export const en = {
   "errorBoundary.copied": "Details Copied",
   "errorBoundary.detailsLabel": "Error details",
   "chat.rawTextFallback": "Raw text fallback",
+  "chat.loadOlder": "Load older messages",
   "chat.channelRateLimitTitle": "Rate limit active: {agents}",
   "chat.rateLimitResetReached": "Reset time reached — you can try again now.",
   "chat.rateLimitDismissAndRetry": "Dismiss & Try Again",

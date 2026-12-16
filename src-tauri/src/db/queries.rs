@@ -398,6 +398,8 @@ impl Database {
                     SUM(CASE WHEN a.kind = 'prompt' THEN 1 ELSE 0 END),
                     COALESCE(SUM(a.input_tokens), 0),
                     COALESCE(SUM(a.output_tokens), 0),
+                    COALESCE(SUM(CASE WHEN a.kind = 'response'
+                        THEN CAST(json_extract(a.detail_json, '$.cacheReadTokens') AS INTEGER) END), 0),
                     COALESCE(SUM(a.cost_usd), 0.0),
                     COALESCE(SUM(CASE WHEN a.kind = 'response'
                         THEN CAST(json_extract(a.detail_json, '$.durationMs') AS INTEGER) END), 0),
@@ -420,11 +422,12 @@ impl Database {
                 turns: r.get::<_, i64>(4)?.max(0) as u64,
                 input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
                 output_tokens: r.get::<_, i64>(6)?.max(0) as u64,
-                cost_usd: r.get(7)?,
-                busy_ms: r.get::<_, i64>(8)?.max(0) as u64,
-                errors: r.get::<_, i64>(9)?.max(0) as u64,
-                rate_limits: r.get::<_, i64>(10)?.max(0) as u64,
-                last_activity: r.get(11)?,
+                cache_read_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                cost_usd: r.get(8)?,
+                busy_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                errors: r.get::<_, i64>(10)?.max(0) as u64,
+                rate_limits: r.get::<_, i64>(11)?.max(0) as u64,
+                last_activity: r.get(12)?,
             })
         })?;
         let mut out = Vec::new();
@@ -901,6 +904,34 @@ impl Database {
         for row in rows {
             messages.push(row?);
         }
+        Ok(messages)
+    }
+
+    /// One page of a thread, oldest first: the newest `limit` messages, or the `limit` messages
+    /// right before `before_id`. Lets the UI open a long channel without loading its whole history.
+    pub fn list_messages_page(
+        &self,
+        thread_id: &str,
+        limit: u32,
+        before_id: Option<&str>,
+    ) -> DbResult<Vec<Message>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, role, content, thinking, agent_id, agent_name,
+                    backend, attachments_json, tool_calls_json, usage_json,
+                    is_error, created_at
+             FROM messages
+             WHERE thread_id = ?1
+               AND (?2 IS NULL OR rowid < (SELECT rowid FROM messages WHERE id = ?2))
+             ORDER BY rowid DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![thread_id, before_id, limit], row_to_message)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        messages.reverse();
         Ok(messages)
     }
 

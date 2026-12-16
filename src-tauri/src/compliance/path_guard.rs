@@ -636,6 +636,21 @@ const PATH_INPUT_KEYS: &[&str] = &[
 
 const COMMAND_INPUT_KEYS: &[&str] = &["command", "cmd", "script", "shell_command"];
 
+/// Keys whose values are file *content* or edit text, never paths. agy's `edit_file` sends
+/// `Edits: [{ Target: "<old code>", Replacement: "<new code>" }]`, and `target` is also a path
+/// key, so without this a line like `require("../../src/x")` was blocked as path traversal.
+const CONTENT_INPUT_KEYS: &[&str] = &[
+    "edits",
+    "content",
+    "codecontent",
+    "replacement",
+    "replacementcontent",
+    "targetcontent",
+    "old_string",
+    "new_string",
+    "text",
+];
+
 /// Extracts all candidate file/directory paths from a tool's JSON input payload.
 pub fn extract_tool_paths(input_json: &JsonValue) -> Vec<String> {
     let mut out = Vec::new();
@@ -648,6 +663,9 @@ fn collect_paths_recursive(value: &JsonValue, out: &mut Vec<String>) {
         JsonValue::Object(map) => {
             for (k, v) in map {
                 let k_lower = k.to_lowercase();
+                if CONTENT_INPUT_KEYS.contains(&k_lower.as_str()) {
+                    continue;
+                }
                 if PATH_INPUT_KEYS.contains(&k_lower.as_str()) {
                     match v {
                         JsonValue::String(s) if !s.trim().is_empty() => {
@@ -1266,6 +1284,23 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_edit_text_with_relative_require_is_not_a_path() {
+        let ws = tempdir().unwrap();
+        let file = ws.path().join("tests").join("spec.luau");
+        let input = json!({
+            "TargetFile": file.to_string_lossy(),
+            "Edits": [{
+                "Target": "local Parts = require(\"../../src/shared/Data/Parts\")",
+                "Replacement": "local Balance = require(\"../../src/shared/Data/Balance\")"
+            }]
+        });
+        assert!(check_tool_input_compliance(ws.path(), "edit_file", &input).is_ok());
+        // A real traversal in a path argument is still blocked.
+        let bad = json!({ "path": "../outside.txt" });
+        assert!(check_tool_input_compliance(ws.path(), "edit_file", &bad).is_err());
+    }
 
     #[test]
     fn test_blocked_credential_paths_cross_platform() {
