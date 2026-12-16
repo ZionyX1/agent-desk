@@ -1624,7 +1624,14 @@ async function mockInvoke<K extends TauriCommandName>(
 
     case TAURI_COMMANDS.GET_THREAD_MESSAGES: {
       const threadId = String(args.threadId);
-      return [...(mockState.messages[threadId] ?? [])] as TauriCommandMap[K]["result"];
+      let all = [...(mockState.messages[threadId] ?? [])];
+      const beforeId = args.beforeId as string | null | undefined;
+      if (beforeId) {
+        const idx = all.findIndex((m) => m.id === beforeId);
+        all = idx >= 0 ? all.slice(0, idx) : all;
+      }
+      const limit = args.limit as number | undefined;
+      return (limit ? all.slice(-limit) : all) as TauriCommandMap[K]["result"];
     }
 
     case TAURI_COMMANDS.SEND_MESSAGE: {

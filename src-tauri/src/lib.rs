@@ -88,6 +88,7 @@ async fn run_auto_merge_loop(
                     break;
                 }
                 commands::auto_merge_tick(&app, &state).await;
+                commands::quota_resume_tick(&app, &state).await;
             }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {

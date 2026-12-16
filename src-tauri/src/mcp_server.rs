@@ -473,7 +473,7 @@ async fn call_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value, S
                 .and_then(Value::as_u64)
                 .map(|n| n.clamp(1, 200) as usize)
                 .unwrap_or(DEFAULT_MESSAGE_LIMIT);
-            let mut msgs = commands::get_thread_messages(st(), req(args, "thread_id")?).await?;
+            let mut msgs = commands::get_thread_messages(st(), req(args, "thread_id")?, None, None).await?;
             let skip = msgs.len().saturating_sub(limit);
             to_json(msgs.split_off(skip))
         }

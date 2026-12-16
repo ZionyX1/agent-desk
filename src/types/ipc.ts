@@ -813,6 +813,7 @@ export interface AgentUsageRow {
   turns: number;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
   costUsd: number;
   busyMs: number;
   errors: number;
@@ -990,7 +991,10 @@ export interface TauriCommandMap {
   list_threads: { args: { agentId?: string | null }; result: Thread[] };
   create_thread: { args: { input: CreateThreadInput }; result: Thread };
   delete_thread: { args: { threadId: string }; result: void };
-  get_thread_messages: { args: { threadId: string }; result: Message[] };
+  get_thread_messages: {
+    args: { threadId: string; limit?: number; beforeId?: string | null };
+    result: Message[];
+  };
   send_message: { args: { input: SendMessageInput }; result: Message };
   stop_thread: { args: { threadId: string }; result: void };
   retry_last_turn: { args: { threadId: string }; result: Message };

@@ -21,6 +21,7 @@ import type {
 } from "@/types/ipc";
 import { TAURI_COMMANDS } from "@/types/ipc";
 import { useAppStore } from "@/lib/store";
+import { formatTokens } from "@/lib/format";
 import { invokeCommand, pickWorkspaceDirectory } from "@/lib/tauri";
 
 const REPO_KEY = "agentdesk.dispatch.repoPath";
@@ -624,7 +625,11 @@ export const DispatchModal: React.FC = () => {
                         <td className="py-1.5 pr-2 text-right font-mono">{u.turns}</td>
                         <td className="py-1.5 pr-2 text-right font-mono">{Math.round(u.busyMs / 60000)}m</td>
                         <td className="py-1.5 pr-2 text-right font-mono">
-                          {(u.inputTokens / 1000).toFixed(1)}k / {(u.outputTokens / 1000).toFixed(1)}k
+                          {(u.inputTokens / 1000).toFixed(1)}k
+                          {(u.cacheReadTokens ?? 0) > 0
+                            ? ` (+${formatTokens(u.cacheReadTokens ?? 0)} cache)`
+                            : ""}{" "}
+                          / {(u.outputTokens / 1000).toFixed(1)}k
                         </td>
                         <td className="py-1.5 pr-2 text-right font-mono">
                           {u.errors + u.rateLimits}

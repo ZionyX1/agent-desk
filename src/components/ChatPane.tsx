@@ -59,6 +59,8 @@ export const ChatPane: React.FC = () => {
     selectedChannel,
     selectedThread,
     messagesByThread,
+    hasOlderByThread,
+    loadOlderMessages,
     streamingByThread,
     pendingApprovals,
     pendingHandoffs,
@@ -119,9 +121,25 @@ export const ChatPane: React.FC = () => {
       .filter((a): a is Agent => Boolean(a));
   }, [agents, selectedChannel]);
 
+  // Threads load lazily (newest page first); older pages are fetched from the backend on demand.
   const threadMessages = selectedThread
     ? (messagesByThread[selectedThread.id] ?? [])
     : [];
+  const hasOlder = selectedThread ? Boolean(hasOlderByThread[selectedThread.id]) : false;
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const showOlder = async () => {
+    if (!selectedThread || loadingOlder) return;
+    const el = feedRef.current;
+    const prevHeight = el?.scrollHeight ?? 0;
+    setLoadingOlder(true);
+    stickToBottomRef.current = false;
+    await loadOlderMessages(selectedThread.id);
+    setLoadingOlder(false);
+    // Keep the reader's place: the page grew above the current view.
+    requestAnimationFrame(() => {
+      if (el) el.scrollTop += el.scrollHeight - prevHeight;
+    });
+  };
   const streamingDraft = selectedThread
     ? streamingByThread[selectedThread.id]
     : undefined;
@@ -210,9 +228,30 @@ export const ChatPane: React.FC = () => {
     return () => clearInterval(id);
   }, [hasAnyResetAt]);
 
-  // Auto-scroll when messages, streaming chunks, approvals, or handoffs update
+  // Follow the bottom only while the user is already there, with instant scrolls: restarting a
+  // smooth scroll on every streamed chunk made the feed stutter and pulled readers back down.
+  const feedRef = useRef<HTMLDivElement | null>(null);
+  const feedInnerRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const scrollFeedToBottom = () => {
+    const el = feedRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    stickToBottomRef.current = true;
+    scrollFeedToBottom();
+  }, [selectedThread?.id]);
+  useEffect(() => {
+    const inner = feedInnerRef.current;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) scrollFeedToBottom();
+    });
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    if (stickToBottomRef.current) scrollFeedToBottom();
   }, [
     selectedThread?.id,
     threadMessages.length,
@@ -670,7 +709,7 @@ export const ChatPane: React.FC = () => {
                   {getBackendShortLabel(selectedAgent.backend)}
                 </span>
                 <span
-                  title={formatAgentModel(selectedAgent.model)}
+                  title={selectedAgent.model || "default"}
                   className="shrink-0 font-mono text-[11px] text-slate-400"
                 >
                   {formatAgentModel(selectedAgent.model)}
@@ -917,8 +956,15 @@ export const ChatPane: React.FC = () => {
       )}
 
       {/* Message Feed */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="mx-auto max-w-3xl">
+      <div
+        ref={feedRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        className="flex-1 overflow-y-auto px-4 py-4"
+      >
+        <div ref={feedInnerRef} className="mx-auto max-w-3xl">
           {isChannelMode && selectedChannel ? (
             threadMessages.length === 0 && !streamingDraft ? (
               <div className="my-10 rounded-2xl border border-desk-border bg-desk-surface/60 p-6 text-center">
@@ -934,6 +980,18 @@ export const ChatPane: React.FC = () => {
               </div>
             ) : (
               <>
+                {hasOlder && (
+                  <div className="mb-3 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => void showOlder()}
+                      className="rounded-full border border-desk-border bg-desk-surface px-3 py-1 text-xs text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                    >
+                      {t("chat.loadOlder")}
+                    </button>
+                  </div>
+                )}
                 {threadMessages.map((msg) => (
                   <MessageBubble
                     key={msg.id}
@@ -1013,7 +1071,19 @@ export const ChatPane: React.FC = () => {
             </div>
           ) : (
             <>
-              {threadMessages.map((msg) => (
+              {hasOlder && (
+                  <div className="mb-3 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingOlder}
+                      onClick={() => void showOlder()}
+                      className="rounded-full border border-desk-border bg-desk-surface px-3 py-1 text-xs text-slate-300 hover:bg-desk-panel disabled:opacity-50"
+                    >
+                      {t("chat.loadOlder")}
+                    </button>
+                  </div>
+                )}
+                {threadMessages.map((msg) => (
                 <MessageBubble
                   key={msg.id}
                   message={msg}

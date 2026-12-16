@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -171,6 +171,92 @@ const ToolCallCollapsible: React.FC<ToolCallCollapsibleProps> = ({ toolCall }) =
   );
 };
 
+/**
+ * Streams arrive in bursty chunks; reveal them at a steady pace instead so text flows.
+ * Speed scales with the backlog, so the display never lags far behind. Finished messages
+ * render immediately.
+ */
+function useSmoothText(target: string, active: boolean): string {
+  const [shown, setShown] = useState(target);
+  const shownRef = useRef(target);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+
+  useEffect(() => {
+    if (!active) {
+      shownRef.current = targetRef.current;
+      setShown(targetRef.current);
+      return;
+    }
+    let raf = 0;
+    let last = performance.now();
+    let lastPaint = 0;
+    const tick = (now: number) => {
+      const goal = targetRef.current;
+      let cur = shownRef.current;
+      if (!goal.startsWith(cur)) cur = ""; // draft was replaced, restart from the new text
+      const backlog = goal.length - cur.length;
+      if (backlog > 0) {
+        const dt = Math.min(now - last, 100);
+        // ~60 chars/s minimum, otherwise drain the backlog in about 0.6 s.
+        const step = Math.max(1, Math.round((Math.max(60, backlog / 0.6) * dt) / 1000));
+        cur = goal.slice(0, cur.length + step);
+        shownRef.current = cur;
+        // Markdown re-render is the costly part: repaint at most ~40 times per second.
+        if (now - lastPaint > 25 || cur.length === goal.length) {
+          lastPaint = now;
+          setShown(cur);
+        }
+      }
+      last = now;
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+
+  return active ? shown : target;
+}
+
+const MARKDOWN_COMPONENTS = {
+  pre({ children }: { children?: React.ReactNode }) {
+    return <>{children}</>;
+  },
+  code({ className, children, ...props }: { className?: string; children?: React.ReactNode }) {
+    const text = String(children ?? "");
+    const isBlock = Boolean(className) || text.includes("\n");
+    if (isBlock) {
+      return <CodeBlock className={className}>{children}</CodeBlock>;
+    }
+    return (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  },
+};
+
+/**
+ * Markdown parsing is the expensive part of a bubble. The app store re-renders every bubble on
+ * each activity event (several per second while agents run), so only re-parse when the text
+ * itself changes.
+ */
+const MarkdownBody = React.memo(function MarkdownBody({
+  content,
+  rawFallbackLabel,
+}: {
+  content: string;
+  rawFallbackLabel: string;
+}) {
+  return (
+    <MarkdownErrorBoundary content={content} rawFallbackLabel={rawFallbackLabel}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+        {content}
+      </ReactMarkdown>
+    </MarkdownErrorBoundary>
+  );
+});
+
 interface MessageBubbleProps {
   message?: Message;
   streamingDraft?: StreamingDraft;
@@ -190,7 +276,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const isStreaming = Boolean(streamingDraft);
   const role = isStreaming ? "assistant" : (message?.role ?? "assistant");
   const isUser = role === "user";
-  const content = isStreaming ? (streamingDraft?.content ?? "") : (message?.content ?? "");
+  const rawContent = isStreaming ? (streamingDraft?.content ?? "") : (message?.content ?? "");
+  const content = useSmoothText(rawContent, isStreaming);
   const thinking = isStreaming
     ? (streamingDraft?.thinking || null)
     : (message?.thinking ?? null);
@@ -271,7 +358,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
         {/* Bubble Card */}
         <div
-          className={`rounded-2xl px-4 py-3 ${
+          className={`min-w-0 max-w-full overflow-hidden rounded-2xl px-4 py-3 [overflow-wrap:anywhere] ${
             isUser
               ? "bg-indigo-600/20 border border-indigo-500/35 text-slate-100"
               : isError
@@ -342,33 +429,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           {/* Markdown Body */}
           {content ? (
             <div className="markdown-body">
-              <MarkdownErrorBoundary
-                content={content}
-                rawFallbackLabel={t("chat.rawTextFallback")}
-              >
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    pre({ children }) {
-                      return <>{children}</>;
-                    },
-                    code({ className, children, ...props }) {
-                      const text = String(children ?? "");
-                      const isBlock = Boolean(className) || text.includes("\n");
-                      if (isBlock) {
-                        return <CodeBlock className={className}>{children}</CodeBlock>;
-                      }
-                      return (
-                        <code className={className} {...props}>
-                          {children}
-                        </code>
-                      );
-                    },
-                  }}
-                >
-                  {content}
-                </ReactMarkdown>
-              </MarkdownErrorBoundary>
+              <MarkdownBody content={content} rawFallbackLabel={t("chat.rawTextFallback")} />
               {isStreaming && <span className="streaming-cursor" />}
             </div>
           ) : isStreaming ? (
@@ -399,6 +460,11 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 output: formatTokens(usage.outputTokens),
               })}
             </span>
+            {(usage.cacheReadTokens ?? 0) > 0 && (
+              <span className="rounded-full border border-desk-border bg-desk-surface px-2 py-0.5 font-mono text-sky-300/80">
+                cache {formatTokens(usage.cacheReadTokens ?? 0)}
+              </span>
+            )}
             {costFormatted && (
               <span className="rounded-full border border-desk-border bg-desk-surface px-2 py-0.5 font-mono text-emerald-400/80">
                 {costFormatted}

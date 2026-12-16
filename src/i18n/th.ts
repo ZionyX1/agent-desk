@@ -579,6 +579,7 @@ export const th: TranslationDict = {
   "errorBoundary.copied": "คัดลอกรายละเอียดแล้ว",
   "errorBoundary.detailsLabel": "รายละเอียดข้อผิดพลาด",
   "chat.rawTextFallback": "แสดงผลแบบข้อความดิบ",
+  "chat.loadOlder": "โหลดข้อความเก่า",
   "chat.channelRateLimitTitle": "ติดขีดจำกัดการใช้งาน: {agents}",
   "chat.rateLimitResetReached": "ครบเวลารีเซ็ตแล้ว — สามารถลองส่งใหม่ได้ทันที",
   "chat.rateLimitDismissAndRetry": "ปิดแถบและลองใหม่",

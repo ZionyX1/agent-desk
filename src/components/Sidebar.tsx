@@ -345,7 +345,7 @@ export const Sidebar: React.FC = () => {
                             {getBackendShortLabel(agent.backend)}
                           </span>
                           <span
-                            title={formatAgentModel(agent.model)}
+                            title={agent.model || "default"}
                             className="min-w-0 truncate font-mono text-[10px] text-slate-500"
                           >
                             {formatAgentModel(agent.model)}

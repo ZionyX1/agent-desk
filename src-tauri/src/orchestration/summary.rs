@@ -19,6 +19,8 @@ pub struct AgentUsageRow {
     pub turns: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub cost_usd: f64,
     pub busy_ms: u64,
     pub errors: u64,
@@ -59,21 +61,34 @@ pub fn format_daily_summary_th(
     let turns: u64 = active.iter().map(|u| u.turns).sum();
     let tin: u64 = active.iter().map(|u| u.input_tokens).sum();
     let tout: u64 = active.iter().map(|u| u.output_tokens).sum();
+    let tcache: u64 = active.iter().map(|u| u.cache_read_tokens).sum();
     let errors: u64 = active.iter().map(|u| u.errors).sum();
     let limits: u64 = active.iter().map(|u| u.rate_limits).sum();
+    let cache_summary = if tcache > 0 {
+        format!(" (+cache {})", fmt_tokens(tcache))
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "\nAgent: ทำงาน {} ตัว, {turns} turn, token เข้า {} / ออก {}, error {errors}, ชน rate limit {limits}\n",
+        "\nAgent: ทำงาน {} ตัว, {turns} turn, token เข้า {}{} / ออก {}, error {errors}, ชน rate limit {limits}\n",
         active.len(),
         fmt_tokens(tin),
+        cache_summary,
         fmt_tokens(tout)
     ));
     for u in &active {
+        let agent_cache = if u.cache_read_tokens > 0 {
+            format!(" (+cache {})", fmt_tokens(u.cache_read_tokens))
+        } else {
+            String::new()
+        };
         let mut line = format!(
-            "- {}: {} turn, {}, token {} / {}",
+            "- {}: {} turn, {}, token {}{} / {}",
             u.agent_name,
             u.turns,
             fmt_minutes(u.busy_ms),
             fmt_tokens(u.input_tokens),
+            agent_cache,
             fmt_tokens(u.output_tokens)
         );
         if u.errors > 0 {
@@ -169,5 +184,18 @@ mod tests {
         ));
         assert!(!text.contains("idle"));
         assert!(text.contains("gh ไม่พร้อม"));
+
+        let cached_usage = vec![AgentUsageRow {
+            agent_name: "agy Worker".into(),
+            turns: 2,
+            input_tokens: 50_000,
+            output_tokens: 4_000,
+            cache_read_tokens: 1_500_000,
+            busy_ms: 10 * 60_000,
+            ..Default::default()
+        }];
+        let cached_text = format_daily_summary_th("2026-12-15", &cached_usage, None, None, &[]);
+        assert!(cached_text.contains("token เข้า 50.0k (+cache 1.5M) / ออก 4.0k"));
+        assert!(cached_text.contains("token 50.0k (+cache 1.5M) / 4.0k"));
     }
 }

@@ -258,6 +258,38 @@ mod tests {
     }
 
     #[test]
+    fn test_list_messages_page_returns_newest_pages_oldest_first() {
+        let db = Database::open_in_memory().unwrap();
+        let agent = db.create_agent(sample_agent_input("/tmp/ws")).unwrap();
+        let thread = db
+            .create_thread(CreateThreadInput { agent_id: agent.id.clone(), title: Some("t".into()) })
+            .unwrap();
+        for n in 0..5 {
+            db.insert_message(&Message {
+                id: format!("m{n}"),
+                thread_id: thread.id.clone(),
+                role: MessageRole::User,
+                content: format!("msg {n}"),
+                thinking: None,
+                agent_id: None,
+                agent_name: None,
+                backend: None,
+                attachments: vec![],
+                tool_calls: vec![],
+                usage: None,
+                is_error: false,
+                created_at: format!("2026-12-08T00:00:0{n}Z"),
+            })
+            .unwrap();
+        }
+        let ids = |v: Vec<Message>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.list_messages_page(&thread.id, 2, None).unwrap()), ["m3", "m4"]);
+        assert_eq!(ids(db.list_messages_page(&thread.id, 2, Some("m3")).unwrap()), ["m1", "m2"]);
+        assert_eq!(ids(db.list_messages_page(&thread.id, 2, Some("m1")).unwrap()), ["m0"]);
+        assert!(db.list_messages_page(&thread.id, 2, Some("m0")).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_threads_messages_fork_and_delete_after_for_retry() {
         let db = Database::open_in_memory().unwrap();
         let agent = db.create_agent(sample_agent_input("/tmp/ws")).unwrap();
